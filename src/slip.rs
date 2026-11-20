@@ -596,7 +596,7 @@ pub fn run(
     slip: Slip,
     dest: Option<&Path>,
     progress: &mut dyn FnMut(f32),
-) -> (Outcome, String) {
+) -> repair::Checked {
     attempt(job, toc, db, slip, dest, progress).unwrap_or_else(|e| repair::failed(&e))
 }
 
@@ -607,7 +607,7 @@ fn attempt(
     slip: Slip,
     dest: Option<&Path>,
     progress: &mut dyn FnMut(f32),
-) -> Result<(Outcome, String)> {
+) -> Result<repair::Checked> {
     let n = job.tracks.len();
     if !slip.valid(n) {
         bail!("no sample slip to repair");
@@ -628,6 +628,7 @@ fn attempt(
         Ok((
             Outcome::NotRepairable,
             format!("Not repairable: {why}; {rerip}"),
+            None,
         ))
     };
     let mut entries: Vec<_> = db::ctdb_exact(db, toc)
@@ -780,11 +781,10 @@ fn check(
 
 /// The corrections that make a realigned album match CTDB, if any do, and
 /// the confidence of the entry it then matches: none if it already does.
-fn repairs(analysis: &repair::Analysis) -> Option<(u32, &[Fix])> {
+fn repairs(analysis: &repair::Analysis) -> Option<(u32, i64, &[Fix])> {
     analysis
         .fix_plan()
-        .map(|(c, _, f)| (c, f))
-        .or_else(|| analysis.verified().map(|(c, _)| (c, &[][..])))
+        .or_else(|| analysis.verified().map(|(c, o)| (c, o, &[][..])))
 }
 
 /// Sums up a realignment (what the drive `did`) that `analysis` found
@@ -797,11 +797,12 @@ fn conclude(
     did: &str,
     dest: Option<&Path>,
     progress: &mut dyn FnMut(f32),
-) -> (Outcome, String) {
+) -> repair::Checked {
     let analysis = &checked.analysis;
-    let Some((confidence, fixes)) = repairs(analysis) else {
-        return (Outcome::NotRepairable, analysis.summary());
+    let Some((confidence, offset, fixes)) = repairs(analysis) else {
+        return (Outcome::NotRepairable, analysis.summary(), None);
     };
+    let entry = Some(repair::CtdbMatch::new(confidence, offset));
     let number = |k: usize| job.tracks[k].number.unwrap_or(k as u32 + 1);
     // The tracks realigning changes (moving silence doesn't), and any
     // others the corrections change.
@@ -838,9 +839,10 @@ fn conclude(
         return (
             Outcome::Repairable,
             format!("{summary}; press r to write a repaired copy"),
+            entry,
         );
     };
-    match write(job, bounds, splice, fixes, &tracks, dest, &mut |f| {
+    let (outcome, msg) = match write(job, bounds, splice, fixes, &tracks, dest, &mut |f| {
         progress((2.0 + f) / 3.0)
     }) {
         Ok((files, encoder)) => (
@@ -856,7 +858,8 @@ fn conclude(
             Outcome::Repairable,
             format!("{summary}. Writing failed: {e:#}"),
         ),
-    }
+    };
+    (outcome, msg, entry)
 }
 
 /// Mismatched tracks to realign one by one, as a drive that loses sync
@@ -1037,7 +1040,7 @@ pub fn realign(
     plan: &Realign,
     dest: Option<&Path>,
     progress: &mut dyn FnMut(f32),
-) -> (Outcome, String) {
+) -> repair::Checked {
     realign_attempt(job, toc, db, plan, dest, progress).unwrap_or_else(|e| repair::failed(&e))
 }
 
@@ -1048,7 +1051,7 @@ fn realign_attempt(
     plan: &Realign,
     dest: Option<&Path>,
     progress: &mut dyn FnMut(f32),
-) -> Result<(Outcome, String)> {
+) -> Result<repair::Checked> {
     let n = job.tracks.len();
     if plan.tracks.is_empty() || plan.tracks.iter().any(|t| t.track >= n) {
         bail!("no tracks to realign");
@@ -1080,6 +1083,7 @@ fn realign_attempt(
                 "Not repairable: CTDB has no repair data for this disc; {}",
                 rerip(&all)
             ),
+            None,
         ));
     };
     entries.retain(|e| repair::entry_stride(e) == stride_frames);
@@ -1237,6 +1241,7 @@ fn realign_attempt(
                         .join(", "),
                     rerip(&ks)
                 ),
+                None,
             ));
         }
     }
@@ -1273,6 +1278,7 @@ fn realign_attempt(
             "Not repairable: realigned track by track, {last_why}; {}",
             rerip(&all)
         ),
+        None,
     ))
 }
 

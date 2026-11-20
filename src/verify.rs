@@ -213,6 +213,13 @@ pub struct AlbumResult {
     /// CTDB's CRC32 leaves out (false for older cache entries).
     #[serde(default)]
     pub ctdb_edges: bool,
+    /// The pressing offset the tracks were judged at against AccurateRip, in
+    /// samples: positive when the rip's audio is later than the database's.
+    #[serde(default)]
+    pub ar_offset: Option<i64>,
+    /// The CTDB entry the rip matches, or that its repair matches.
+    #[serde(default)]
+    pub ctdb_match: Option<crate::repair::CtdbMatch>,
 }
 
 impl AlbumResult {
@@ -327,6 +334,8 @@ fn blank_result(job: &AlbumJob) -> AlbumResult {
         realign: None,
         slips_version: SLIPS_VERSION,
         ctdb_edges: true,
+        ar_offset: None,
+        ctdb_match: None,
         tracks: job
             .tracks
             .iter()
@@ -685,6 +694,7 @@ fn verify_with_inner(
     // matches only somewhere else has gained or lost samples.
     if let Some(p) = pressings.as_deref() {
         let (o, c) = album_offset(&crcs, p);
+        result.ar_offset = Some(*o);
         for k in 0..n {
             let m = find_match(k, &c[k], Some(p));
             set(&mut result.tracks[k], k, (*o, c[k], m));
@@ -1078,7 +1088,7 @@ pub fn verify_ctdb_first(
     ar: Option<&AlbumResult>,
     prep: Option<CtdbPrep>,
     progress: Progress<'_>,
-) -> (AlbumResult, Option<(Outcome, String)>) {
+) -> (AlbumResult, Option<repair::Checked>) {
     let (mut result, checked) = verify_ctdb_first_inner(job, db, opts, dest, ar, prep, progress);
     incomplete_unless_found(job, &mut result);
     (result, checked)
@@ -1092,7 +1102,7 @@ fn verify_ctdb_first_inner(
     ar: Option<&AlbumResult>,
     prep: Option<CtdbPrep>,
     progress: Progress<'_>,
-) -> (AlbumResult, Option<(Outcome, String)>) {
+) -> (AlbumResult, Option<repair::Checked>) {
     let mut result = blank_result(job);
     result.ctdb_first = true;
     result.ctdb_only = opts.ctdb_only;
@@ -1162,7 +1172,7 @@ fn verify_ctdb_first_inner(
         .filter(|a| !a.md5_mismatch)
         .and_then(|a| a.verified())
     else {
-        let (mut outcome, mut msg) = match &analysis {
+        let (mut outcome, mut msg, mut entry) = match &analysis {
             Ok(a) => repair::finish(job, a, dest, &[]),
             Err(e) => repair::failed(e),
         };
@@ -1172,7 +1182,8 @@ fn verify_ctdb_first_inner(
             result.ctdb_toc = Some(toc);
             result.repair_outcome = Some(outcome);
             result.repair = Some(msg.clone());
-            return (result, Some((outcome, msg)));
+            result.ctdb_match = entry;
+            return (result, Some((outcome, msg, entry)));
         }
         // Not a clean CTDB match: let AccurateRip have its say.
         let mut ar = accuraterip(job, db, opts, ar, progress);
@@ -1181,12 +1192,12 @@ fn verify_ctdb_first_inner(
         if outcome == Outcome::NotRepairable
             && let Some(slip) = ar.slip
         {
-            (outcome, msg) = crate::slip::run(job, &toc, db, slip, dest, &mut |f| {
+            (outcome, msg, entry) = crate::slip::run(job, &toc, db, slip, dest, &mut |f| {
                 progress(Stage::Realign, f)
             });
         }
-        (outcome, msg) = repair::with_realign(
-            (outcome, msg),
+        (outcome, msg, entry) = repair::with_realign(
+            (outcome, msg, entry),
             job,
             &toc,
             db,
@@ -1198,6 +1209,7 @@ fn verify_ctdb_first_inner(
         ar.ctdb_toc = Some(toc);
         ar.repair_outcome = Some(outcome);
         ar.repair = Some(msg.clone());
+        ar.ctdb_match = entry;
         if outcome == Outcome::Failed {
             ar.recheck = true;
         }
@@ -1224,7 +1236,7 @@ fn verify_ctdb_first_inner(
                 ar.recheck = true;
             }
         }
-        return (ar, Some((outcome, msg)));
+        return (ar, Some((outcome, msg, entry)));
     };
 
     // An entry this weak may be this very rip, submitted by whoever ripped
@@ -1244,7 +1256,7 @@ fn verify_ctdb_first_inner(
             ar.ctdb_known = true;
             ar.ctdb_toc = Some(toc);
             // So a more confident entry can be repaired to.
-            let (mut outcome, mut msg) = match analysis.as_mut() {
+            let (mut outcome, mut msg, mut entry) = match analysis.as_mut() {
                 Ok(a) if ar.verdict == Verdict::RipErrors => {
                     a.distrust_below(weak_ctdb_below(opts));
                     // The repair may now go to another layout's entry.
@@ -1253,7 +1265,11 @@ fn verify_ctdb_first_inner(
                     }
                     repair::finish(job, a, dest, &[])
                 }
-                _ => (Outcome::Verified, String::new()),
+                _ => (
+                    Outcome::Verified,
+                    String::new(),
+                    Some(repair::CtdbMatch::new(confidence, offset)),
+                ),
             };
             // Slipped, the rip may still be repairable to a confident entry
             // once realigned.
@@ -1265,7 +1281,7 @@ fn verify_ctdb_first_inner(
                     Some(slip) => crate::slip::run(job, &toc, db, slip, dest, &mut |f| {
                         progress(Stage::Realign, f)
                     }),
-                    None => (Outcome::NotRepairable, String::new()),
+                    None => (Outcome::NotRepairable, String::new(), None),
                 };
                 realigned = repair::with_realign(
                     realigned,
@@ -1277,7 +1293,7 @@ fn verify_ctdb_first_inner(
                     &mut |f| progress(Stage::Realign, f),
                 );
                 if matches!(realigned.0, Outcome::Repairable | Outcome::Repaired) {
-                    (outcome, msg) = realigned;
+                    (outcome, msg, entry) = realigned;
                 }
             }
             let msg = match outcome {
@@ -1296,7 +1312,8 @@ fn verify_ctdb_first_inner(
                 ar.recheck = recheck;
             }
             ar.repair = Some(msg.clone());
-            return (ar, Some((outcome, msg)));
+            ar.ctdb_match = entry;
+            return (ar, Some((outcome, msg, entry)));
         }
     }
 
@@ -1311,13 +1328,14 @@ fn verify_ctdb_first_inner(
     ) && !a.blind_tracks(&ar.mismatched()).is_empty()
     {
         let mut ar = accuraterip(job, db, opts, Some(ar), progress);
-        let (outcome, msg) = repair::finish(job, a, dest, &ar.mismatched());
+        let (outcome, msg, entry) = repair::finish(job, a, dest, &ar.mismatched());
         ar.reason = format!("{}; {}", ar.reason, outcome.verdict_note());
         ar.ctdb_known = true;
         ar.ctdb_toc = Some(toc);
         ar.repair_outcome = Some(outcome);
         ar.repair = Some(msg.clone());
-        return (ar, Some((outcome, msg)));
+        ar.ctdb_match = entry;
+        return (ar, Some((outcome, msg, entry)));
     }
 
     // An image's layout comes from its CUE sheet (or a hidden track's file):
@@ -1333,13 +1351,17 @@ fn verify_ctdb_first_inner(
         t.status = TrackStatus::AccurateCtdb;
     }
     result.verdict = Verdict::Accurate;
-    let offset = repair::CtdbMatch::new(confidence, offset).offset;
-    result.reason = format!("{CTDB_MATCH}{confidence}, offset {offset:+}){corroboration}");
+    let entry = repair::CtdbMatch::new(confidence, offset);
+    result.reason = format!(
+        "{CTDB_MATCH}{confidence}, offset {:+}){corroboration}",
+        entry.offset
+    );
+    result.ctdb_match = Some(entry);
     result.ctdb_known = true;
     result.ctdb_toc = Some(toc);
     result.repair_outcome = Some(Outcome::Verified);
     let msg = analysis.map(|a| a.summary()).unwrap_or_default();
-    (result, Some((Outcome::Verified, msg)))
+    (result, Some((Outcome::Verified, msg, Some(entry))))
 }
 
 /// Sets a `--ctdb-only` verdict for an album that isn't a clean CTDB match,

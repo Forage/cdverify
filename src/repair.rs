@@ -47,6 +47,10 @@ impl CtdbMatch {
 }
 use crate::slip::{Realign, Slip};
 
+/// What checking a rip against CTDB's parity data found: the outcome, a
+/// description for people, and the entry matched, if any.
+pub type Checked = (Outcome, String, Option<CtdbMatch>);
+
 /// What one CTDB entry says about the rip.
 #[derive(Debug, Clone, Serialize)]
 pub enum EntryStatus {
@@ -296,6 +300,13 @@ impl Analysis {
         self.fix_plan()
             .map(|(_, _, fixes)| affected_tracks(&self.bounds, fixes))
             .unwrap_or_default()
+    }
+
+    /// The entry the rip matches exactly, or else the one its most confident
+    /// repair matches.
+    pub fn entry(&self) -> Option<CtdbMatch> {
+        self.fix_plan()
+            .map(|(conf, offset, _)| CtdbMatch::new(conf, offset))
     }
 
     pub fn repairable(&self) -> bool {
@@ -778,7 +789,7 @@ pub fn run(
     distrust_below: u32,
     mismatched: &[(usize, i64)],
     progress: &mut dyn FnMut(f32),
-) -> (Outcome, String) {
+) -> Checked {
     let first = match slip {
         Some(slip) => crate::slip::run(job, toc, db, slip, dest, progress),
         None => match analyze(
@@ -818,19 +829,19 @@ pub fn run(
 /// slip), retried with its mismatched tracks realigned one by one, if
 /// AccurateRip suggests how.
 pub fn with_realign(
-    first: (Outcome, String),
+    first: Checked,
     job: &AlbumJob,
     toc: &str,
     db: &Db,
     realign: Option<&Realign>,
     dest: Option<&Path>,
     progress: &mut dyn FnMut(f32),
-) -> (Outcome, String) {
+) -> Checked {
     let Some(plan) = realign.filter(|_| first.0 == Outcome::NotRepairable) else {
         return first;
     };
     match crate::slip::realign(job, toc, db, plan, dest, progress) {
-        (Outcome::Failed, _) => first,
+        (Outcome::Failed, ..) => first,
         second => second,
     }
 }
@@ -845,8 +856,8 @@ fn join_numbers(tracks: &[u32]) -> String {
 }
 
 /// The outcome of an [`analyze`] that failed.
-pub fn failed(e: &anyhow::Error) -> (Outcome, String) {
-    (Outcome::Failed, format!("Repair check failed: {e:#}"))
+pub fn failed(e: &anyhow::Error) -> Checked {
+    (Outcome::Failed, format!("Repair check failed: {e:#}"), None)
 }
 
 /// The second half of [`run`]: writes repaired copies to `dest` if possible.
@@ -858,7 +869,7 @@ pub fn finish(
     analysis: &Analysis,
     dest: Option<&Path>,
     mismatched: &[(usize, i64)],
-) -> (Outcome, String) {
+) -> Checked {
     let blind = analysis.blind_tracks(mismatched);
     if let (Some((conf, offset)), Some((a, b)), false) = (
         analysis.verified(),
@@ -866,23 +877,26 @@ pub fn finish(
         blind.is_empty(),
     ) {
         let total = analysis.bounds.last().copied().unwrap_or(0);
-        let offset = CtdbMatch::new(conf, offset).offset;
+        let entry = CtdbMatch::new(conf, offset);
         return (
             Outcome::Blind,
             format!(
-                "Matches CTDB exactly (confidence {conf}, offset {offset:+}), but CTDB's \
+                "Matches CTDB exactly (confidence {conf}, offset {:+}), but CTDB's \
                  checksum leaves out the first {a} and last {} frames of the disc, where \
                  AccurateRip still checks some: CTDB can't confirm track{} {}, where AccurateRip \
                  finds errors, or repair {}",
+                entry.offset,
                 total.saturating_sub(b),
                 if blind.len() == 1 { "" } else { "s" },
                 join_numbers(&blind),
                 if blind.len() == 1 { "it" } else { "them" },
             ),
+            Some(entry),
         );
     }
     let summary = analysis.summary();
-    match (dest, analysis.outcome()) {
+    let entry = analysis.entry();
+    let (outcome, msg) = match (dest, analysis.outcome()) {
         (Some(dest), Outcome::Repairable) => {
             match write_repaired(job, analysis, dest, &mut |_| {}) {
                 Ok((files, encoder)) => (
@@ -905,7 +919,8 @@ pub fn finish(
             format!("{summary}; press r to write a repaired copy"),
         ),
         (_, outcome) => (outcome, summary),
-    }
+    };
+    (outcome, msg, entry)
 }
 
 /// Where repaired copies of an album in `dir` go: `out` mirrors the library.
