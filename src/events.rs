@@ -137,6 +137,26 @@ impl Emitter {
                     "fraction": f64::from(pct) / 100.0,
                 })]
             }
+            Event::Track {
+                worker,
+                dir,
+                album,
+                number,
+                index,
+                tracks,
+                pass,
+                phase,
+            } => vec![json!({
+                "type": "track",
+                "worker": worker,
+                "dir": path(dir),
+                "album": album,
+                "number": number,
+                "index": index + 1,
+                "tracks": tracks,
+                "pass": pass,
+                "phase": phase,
+            })],
             // Only the TUI's `r` key starts these.
             Event::Repair { .. } => Vec::new(),
             Event::Done {

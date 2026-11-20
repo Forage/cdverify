@@ -26,10 +26,26 @@ they don't know.
 | `total` | Once the library has been scanned | `folders`: the number of folders to check |
 | `started` | A worker starts checking a folder that isn't in the cache | `worker`, `dir`, `label` (`dir` relative to the library) |
 | `progress` | While a folder is checked, at most once per percent | `worker`, `dir`, `stage` (see below), `fraction` (0 to 1, for the whole folder) |
+| `track` | While a folder is checked, each time decoding an album reaches a track, and each time writing a repaired copy starts on a file | `worker`, `dir`, `album` (its title), `phase` (`check` or `repair`), `number` (the track number), `index` (1-based) of `tracks`, `pass` (see below) |
 | `album` | For each album found in a folder | `dir`, `from_cache`, `album` (see below), `other_mode` (the same album checked in the other mode, or `null`) |
 | `folder` | A folder is done, after its `album` lines | `worker`, `dir`, `from_cache` |
 | `warning` | Something went wrong that doesn't stop the run, such as a failed cache write | `message` |
 | `finished` | Last line, once the report is written | `complete` (`false` if the workers stopped before every folder was checked), `folders`, `from_cache` (how many folders came from the cache), `report`, `text_report` (paths as given) |
+
+In the `check` phase, `index` and `tracks` are the track's position in the
+album, and `pass` counts the album's decodes: every check decodes it once
+(pass 1); a second pass is rare (more pressing offsets to try, or a sample
+slip to realign). To show which track is being read, follow pass 1.
+
+In the `repair` phase, a repaired copy is being written: `index` and
+`tracks` count the files to write (for separate tracks, the damaged
+tracks), and `number` is the first track in the file. `pass` means
+nothing there. A realigned repair decodes the album again to write it;
+that decode isn't reported as `check` tracks. A file's line goes out when
+work on it starts: decoding it, checking it's unchanged since the check, and
+encoding the copy. The repair can still fail on that file (one edited since
+the check, say); then no copy is put in place, and the album's result says
+why. `progress` covers the whole folder.
 
 `stage` is what the check of an album is doing: `check` (the first decode),
 `offsets` (AccurateRip checksums at other pressings' offsets), `realign`

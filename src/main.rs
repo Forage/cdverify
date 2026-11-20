@@ -518,6 +518,41 @@ fn has_repaired_copy(
         .any(|name| dest.join(name).is_file())
 }
 
+/// A hook that turns where an album's decodes and repair writing are into
+/// Track events.
+fn track_hook(
+    tx: &Sender<Event>,
+    worker: usize,
+    dir: &std::path::Path,
+    job: &scan::AlbumJob,
+) -> decode::TrackHook {
+    let (tx, title, dir) = (tx.clone(), job.title.clone(), dir.to_path_buf());
+    let numbers: Vec<u32> = (job.tracks.iter().enumerate())
+        .map(|(k, t)| t.number.unwrap_or(k as u32 + 1))
+        .collect();
+    let mut pass = 0;
+    Box::new(move |d| {
+        let (phase, k, index, tracks) = match d {
+            decode::Decoding::Pass => {
+                pass += 1;
+                return;
+            }
+            decode::Decoding::Track(k) => ("check", k, k, numbers.len()),
+            decode::Decoding::Writing { track, nth, of } => ("repair", track, nth, of),
+        };
+        let _ = tx.send(Event::Track {
+            worker,
+            dir: dir.clone(),
+            album: title.clone(),
+            number: numbers[k],
+            index,
+            tracks,
+            pass,
+            phase,
+        });
+    })
+}
+
 /// Checks one folder, or takes its results from `prior`, and returns its
 /// `Done` event.
 #[expect(
@@ -611,7 +646,12 @@ fn check_folder(
                 });
             };
             let other = other_hit.as_mut().and_then(Iterator::next);
-            check_album(job, root, db, opts, both, ro, other, &mut progress)
+            let check = || check_album(job, root, db, opts, both, ro, other, &mut progress);
+            // Only --json shows which track is being decoded.
+            match json {
+                true => decode::with_track_hook(track_hook(tx, worker, dir, job), check),
+                false => check(),
+            }
         })
         .unzip();
     Event::Done {

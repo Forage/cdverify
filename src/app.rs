@@ -28,6 +28,22 @@ pub enum Event {
         stage: Stage,
         frac: f32,
     },
+    /// A decode of an album reached a track (for --json).
+    Track {
+        worker: usize,
+        dir: PathBuf,
+        album: String,
+        number: u32,
+        /// 0-based position in the album, of `tracks`.
+        index: usize,
+        tracks: usize,
+        /// Which decode of the album this is: 1 for the first, which every
+        /// check makes; more for a second offset pass or a realigned repair.
+        pass: u32,
+        /// "check" while decoding to check, "repair" while writing repaired
+        /// copies (`index` and `tracks` then count the files to write).
+        phase: &'static str,
+    },
     /// Progress or outcome of a repair started with `r`.
     Repair {
         dir: PathBuf,
@@ -161,6 +177,7 @@ impl App {
                     },
                 );
             }
+            Event::Track { .. } => {}
             Event::Progress {
                 worker,
                 stage,
