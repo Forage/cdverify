@@ -1292,13 +1292,31 @@ fn ctdb_layout(
         return Ok(db::ctdb_repair_info(db, &toc)?.map(|_| CtdbDisc::Layout(layout)));
     }
     let plain = db::ctdb_toc(offsets, audio_end, None);
-    if db::ctdb_repair_info(db, &plain)?.is_some() {
-        return Ok(Some(CtdbDisc::AudioOnly));
-    }
-    Ok(db::ctdb_layouts(db, offsets, audio_end)?
-        .into_iter()
-        .next()
-        .map(CtdbDisc::Layout))
+    let plain_confidence = db::ctdb_repair_info(db, &plain)?.map(|(c, _)| c);
+    // CTDB can know a disc both ways: an Enhanced CD ripped with and without
+    // its data track. The way most submissions know it wins.
+    // Once CTDB knows the audio-only TOC, a failed lookup of the other
+    // layouts only means there's nothing to compare it with.
+    let known_plain = plain_confidence.is_some();
+    let layouts = match db::ctdb_layouts(db, offsets, audio_end) {
+        Ok(layouts) => layouts,
+        Err(_) if known_plain => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let Some(layout) = layouts.into_iter().next() else {
+        return Ok(plain_confidence.map(|_| CtdbDisc::AudioOnly));
+    };
+    let toc = db::ctdb_toc(offsets, audio_end, Some(layout));
+    let confidence = match db::ctdb_repair_info(db, &toc) {
+        Ok(info) => info.map(|(c, _)| c),
+        Err(_) if known_plain => None,
+        Err(e) => return Err(e),
+    };
+    Ok(match (plain_confidence, confidence) {
+        (Some(p), Some(c)) if c > p => Some(CtdbDisc::Layout(layout)),
+        (Some(_), _) => Some(CtdbDisc::AudioOnly),
+        (None, _) => Some(CtdbDisc::Layout(layout)),
+    })
 }
 
 /// Looks up the data track of an Enhanced CD in CTDB and returns the first
