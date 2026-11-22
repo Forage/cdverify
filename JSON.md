@@ -126,6 +126,7 @@ Each entry of `tracks`:
 | `offset` | The pressing offset the track was judged at, in samples |
 | `status` | `Accurate`, `AccurateTag` (from a dBpoweramp `ACCURATERIPRESULT` tag), `AccurateCtdb` (the whole rip matches CTDB), `LowConfidence`, `Mismatch`, `NotInDb`, `Corrupted` or `Unchecked` |
 | `note` | A problem with the track, if any |
+| `ctdb` | What CTDB says about the track, as CUETools shows it per track: `confidence` (how many of the disc's CTDB submissions have this track's audio: the confidence of each entry whose CRC32 for the track matches, at that entry's offset), `total` (all submissions for the disc), counted over the entries of the TOC that settles the check (see `ctdb_toc`; CTDB can know a disc in more than one layout), and for a repairable rip `repaired` (the same once the repair is applied, also before it's written) and `fixed` (samples the repair changes in this track; `repaired` is `null` and `fixed` 0 without a repair). `null` if the album wasn't checked against CTDB's parity data in CTDB-first mode, if no entry of that TOC gives track CRCs, or if the outcome comes from realigning a sample slip (the counts are for the audio as ripped) |
 
 Checksums are unsigned 32-bit numbers. Missing values are `null`. Fields
 added after a result was cached are `null` for that result until the album

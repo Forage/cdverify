@@ -120,6 +120,10 @@ pub struct TrackResult {
     /// for older cache entries).
     #[serde(default)]
     pub disputed: Option<u32>,
+    /// What CTDB says about the track, if the album was checked against
+    /// its parity data and an entry gives track CRCs.
+    #[serde(default)]
+    pub ctdb: Option<crate::repair::CtdbTrack>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -351,6 +355,7 @@ fn blank_result(job: &AlbumJob) -> AlbumResult {
                 status: TrackStatus::Unchecked,
                 note: t.problem.clone(),
                 disputed: None,
+                ctdb: None,
             })
             .collect(),
     }
@@ -1178,15 +1183,13 @@ fn verify_ctdb_first_inner(
         };
         if opts.ctdb_only {
             ctdb_only_verdict(&mut result, analysis.as_ref().ok(), outcome, &msg);
-            result.ctdb_known = outcome != Outcome::Failed;
-            result.ctdb_toc = Some(toc);
-            result.repair_outcome = Some(outcome);
-            result.repair = Some(msg.clone());
-            result.ctdb_match = entry;
-            return (result, Some((outcome, msg, entry)));
+            let checked = (outcome, msg, entry);
+            set_ctdb(&mut result, toc, &checked, analysis.as_ref().ok());
+            return (result, Some(checked));
         }
         // Not a clean CTDB match: let AccurateRip have its say.
         let mut ar = accuraterip(job, db, opts, ar, progress);
+        let as_ripped = (outcome, msg.clone(), entry);
         // A sample slip is beyond the parity as ripped, but maybe not once
         // realigned.
         if outcome == Outcome::NotRepairable
@@ -1205,11 +1208,11 @@ fn verify_ctdb_first_inner(
             dest,
             &mut |f| progress(Stage::Realign, f),
         );
-        ar.ctdb_known = outcome != Outcome::Failed;
-        ar.ctdb_toc = Some(toc);
-        ar.repair_outcome = Some(outcome);
-        ar.repair = Some(msg.clone());
-        ar.ctdb_match = entry;
+        // The per-track counts are for the audio as ripped: not for an
+        // outcome a realign gave.
+        let checked = (outcome, msg.clone(), entry);
+        let tracks = analysis.as_ref().ok().filter(|_| checked == as_ripped);
+        set_ctdb(&mut ar, toc, &checked, tracks);
         if outcome == Outcome::Failed {
             ar.recheck = true;
         }
@@ -1273,6 +1276,7 @@ fn verify_ctdb_first_inner(
             };
             // Slipped, the rip may still be repairable to a confident entry
             // once realigned.
+            let mut from_realign = false;
             if ar.verdict == Verdict::RipErrors
                 && matches!(outcome, Outcome::Verified | Outcome::NotRepairable)
             {
@@ -1294,6 +1298,7 @@ fn verify_ctdb_first_inner(
                 );
                 if matches!(realigned.0, Outcome::Repairable | Outcome::Repaired) {
                     (outcome, msg, entry) = realigned;
+                    from_realign = true;
                 }
             }
             let msg = match outcome {
@@ -1307,13 +1312,15 @@ fn verify_ctdb_first_inner(
                     msg
                 }
             };
-            ar.repair_outcome = Some(outcome);
+            let toc = ar.ctdb_toc.take().unwrap_or_default();
+            let checked = (outcome, msg, entry);
+            // As above: the counts aren't for a realigned rip.
+            let tracks = analysis.as_ref().ok().filter(|_| !from_realign);
+            set_ctdb(&mut ar, toc, &checked, tracks);
             if let Some(recheck) = outcome.recheck().filter(|_| outcome != Outcome::Verified) {
                 ar.recheck = recheck;
             }
-            ar.repair = Some(msg.clone());
-            ar.ctdb_match = entry;
-            return (ar, Some((outcome, msg, entry)));
+            return (ar, Some(checked));
         }
     }
 
@@ -1328,14 +1335,10 @@ fn verify_ctdb_first_inner(
     ) && !a.blind_tracks(&ar.mismatched()).is_empty()
     {
         let mut ar = accuraterip(job, db, opts, Some(ar), progress);
-        let (outcome, msg, entry) = repair::finish(job, a, dest, &ar.mismatched());
-        ar.reason = format!("{}; {}", ar.reason, outcome.verdict_note());
-        ar.ctdb_known = true;
-        ar.ctdb_toc = Some(toc);
-        ar.repair_outcome = Some(outcome);
-        ar.repair = Some(msg.clone());
-        ar.ctdb_match = entry;
-        return (ar, Some((outcome, msg, entry)));
+        let checked = repair::finish(job, a, dest, &ar.mismatched());
+        ar.reason = format!("{}; {}", ar.reason, checked.0.verdict_note());
+        set_ctdb(&mut ar, toc, &checked, Some(a));
+        return (ar, Some(checked));
     }
 
     // An image's layout comes from its CUE sheet (or a hidden track's file):
@@ -1350,6 +1353,7 @@ fn verify_ctdb_first_inner(
     for t in &mut result.tracks {
         t.status = TrackStatus::AccurateCtdb;
     }
+    set_ctdb_tracks(&mut result, analysis.as_ref().ok());
     result.verdict = Verdict::Accurate;
     let entry = repair::CtdbMatch::new(confidence, offset);
     result.reason = format!(
@@ -1362,6 +1366,36 @@ fn verify_ctdb_first_inner(
     result.repair_outcome = Some(Outcome::Verified);
     let msg = analysis.map(|a| a.summary()).unwrap_or_default();
     (result, Some((Outcome::Verified, msg, Some(entry))))
+}
+
+/// Gives `result` what the CTDB check of `toc` found (`checked`, and
+/// `analysis` if it ran to the end): its outcome and description, the entry
+/// matched, and what CTDB says about each track.
+fn set_ctdb(
+    result: &mut AlbumResult,
+    toc: String,
+    (outcome, msg, entry): &repair::Checked,
+    analysis: Option<&repair::Analysis>,
+) {
+    result.ctdb_known = *outcome != Outcome::Failed;
+    result.ctdb_toc = Some(toc);
+    result.repair_outcome = Some(*outcome);
+    result.repair = Some(msg.clone());
+    result.ctdb_match = *entry;
+    set_ctdb_tracks(result, analysis);
+}
+
+/// Gives each track what CTDB says about it, from the CTDB check.
+fn set_ctdb_tracks(result: &mut AlbumResult, analysis: Option<&repair::Analysis>) {
+    let Some(tracks) = analysis
+        .map(repair::Analysis::tracks)
+        .filter(|t| t.len() == result.tracks.len())
+    else {
+        return;
+    };
+    for (t, c) in result.tracks.iter_mut().zip(tracks) {
+        t.ctdb = Some(c);
+    }
 }
 
 /// Sets a `--ctdb-only` verdict for an album that isn't a clean CTDB match,
@@ -2207,6 +2241,7 @@ mod tests {
             status,
             note: None,
             disputed: None,
+            ctdb: None,
         }
     }
 
@@ -2467,6 +2502,7 @@ mod tests {
             status,
             note: None,
             disputed: None,
+            ctdb: None,
         }
     }
 

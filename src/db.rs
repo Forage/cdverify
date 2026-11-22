@@ -145,6 +145,9 @@ pub struct CtdbEntry {
     pub parity: Option<String>,
     /// Where the full parity file is.
     pub parity_url: Option<String>,
+    /// CRC32 of each audio track over the same region as `crc32` (see
+    /// [`crate::parity::crc_window`]), cut at the tracks' starts.
+    pub track_crcs: Option<Vec<u32>>,
 }
 
 /// Queries CTDB by TOC (`start:start:…:leadout`, data tracks prefixed with
@@ -189,6 +192,11 @@ pub fn parse_ctdb_entries(xml: &str) -> Vec<CtdbEntry> {
             toc: toc.to_string(),
             has_parity: attr("hasparity").is_some_and(|p| !p.is_empty()),
             crc32: attr("crc32").and_then(|c| u32::from_str_radix(c, 16).ok()),
+            track_crcs: attr("trackcrcs").and_then(|t| {
+                t.split_whitespace()
+                    .map(|c| u32::from_str_radix(c, 16).ok())
+                    .collect()
+            }),
             // These size the parity pass, so nonsense is dropped here.
             stride: attr("stride")
                 .and_then(|s| s.parse().ok())
@@ -499,6 +507,19 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parses_ctdb_track_crcs() {
+        let xml = r#"<ctdb>
+ <entry confidence="16" crc32="1" toc="0:100:200" trackcrcs="0a1b2c3d ffffffff" />
+ <entry confidence="1" toc="0:100:200" trackcrcs="nonsense 1" />
+ <entry confidence="2" toc="0:100:200" />
+</ctdb>"#;
+        let entries = parse_ctdb_entries(xml);
+        assert_eq!(entries[0].track_crcs, Some(vec![0x0a1b2c3d, 0xffffffff]));
+        assert_eq!(entries[1].track_crcs, None);
+        assert_eq!(entries[2].track_crcs, None);
     }
 
     #[test]
