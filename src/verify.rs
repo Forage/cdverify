@@ -389,6 +389,18 @@ pub fn verify_with(
     job: &AlbumJob,
     db: &Db,
     opts: &Options,
+    ctdb: Option<&mut CtdbPrep>,
+    progress: Progress<'_>,
+) -> AlbumResult {
+    let mut result = verify_with_inner(job, db, opts, ctdb, progress);
+    incomplete_unless_found(job, &mut result);
+    result
+}
+
+fn verify_with_inner(
+    job: &AlbumJob,
+    db: &Db,
+    opts: &Options,
     mut ctdb: Option<&mut CtdbPrep>,
     progress: Progress<'_>,
 ) -> AlbumResult {
@@ -926,6 +938,20 @@ fn accuraterip(
 /// (`--repair`). Also returns the CTDB check's outcome and description, if
 /// it ran. `prep`, from [`CtdbPrep::new`], saves a decode if it was fed one.
 pub fn verify_ctdb_first(
+    job: &AlbumJob,
+    db: &Db,
+    opts: &Options,
+    dest: Option<&Path>,
+    ar: Option<&AlbumResult>,
+    prep: Option<CtdbPrep>,
+    progress: Progress<'_>,
+) -> (AlbumResult, Option<(Outcome, String)>) {
+    let (mut result, checked) = verify_ctdb_first_inner(job, db, opts, dest, ar, prep, progress);
+    incomplete_unless_found(job, &mut result);
+    (result, checked)
+}
+
+fn verify_ctdb_first_inner(
     job: &AlbumJob,
     db: &Db,
     opts: &Options,
@@ -1682,10 +1708,15 @@ fn check_eligible(job: &AlbumJob) -> Result<(), String> {
     {
         return Err("Incomplete album (track numbers not 1..n)".into());
     }
+    // One track more than there are is what taggers make of an Enhanced
+    // CD's data track: such an album is checked, and called incomplete
+    // after all only if neither database knows it (see
+    // [`incomplete_unless_found`]).
     if let Some(total) = job.tracks.iter().find_map(|t| t.total)
         && total != n
+        && total != n + 1
     {
-        return Err(format!("Incomplete album ({n} of {total} tracks)"));
+        return Err(incomplete(n, total));
     }
     if n > 99 {
         return Err("More than 99 tracks".into());
@@ -1701,6 +1732,24 @@ fn check_eligible(job: &AlbumJob) -> Result<(), String> {
         return Err("Longer than a CD can hold".into());
     }
     Ok(())
+}
+
+fn incomplete(n: u32, total: u32) -> String {
+    format!("Incomplete album ({n} of {total} tracks)")
+}
+
+/// An album whose track total is one more than its tracks, which neither
+/// database knows, is more likely missing its last track than an Enhanced
+/// CD: it's reported as incomplete, as before.
+fn incomplete_unless_found(job: &AlbumJob, result: &mut AlbumResult) {
+    let n = job.tracks.len() as u32;
+    if job.tracks.iter().find_map(|t| t.total) == Some(n + 1)
+        && result.verdict == Verdict::NotFound
+        && result.data_track.is_none()
+    {
+        result.verdict = Verdict::CannotCheck;
+        result.reason = incomplete(n, n + 1);
+    }
 }
 
 /// The most a CD's TOC can address: 100 minutes at 75 sectors a second.
