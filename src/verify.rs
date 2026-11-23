@@ -414,6 +414,7 @@ fn verify_with_inner(
     let mut result = blank_result(job);
     if let Err(reason) = check_eligible(job) {
         result.reason = reason;
+        result.recheck = true;
         return result;
     }
     let (sectors, id) = identify(job, &mut result);
@@ -857,6 +858,11 @@ pub fn cached_valid(albums: &[AlbumResult], opts: &Options) -> bool {
         // Probing again is cheap, and newer versions may open more files
         // or read more of their parameters.
         && albums.iter().all(|a| !probe_incomplete(&a.reason))
+        // Nor are albums that can't be checked at all final: rejecting one
+        // takes no decoding, and newer versions accept more (a hidden
+        // track's file, a data track in the track total). Versions before
+        // this one cached them.
+        && albums.iter().all(|a| a.verdict != Verdict::CannotCheck)
         // Sample slips found before they could be repaired get another look.
         && albums.iter().all(|a| {
             !a.diagnosis
@@ -972,6 +978,7 @@ fn verify_ctdb_first_inner(
     result.ctdb_only = opts.ctdb_only;
     if let Err(reason) = check_eligible(job) {
         result.reason = reason;
+        result.recheck = true;
         return (result, None);
     }
     let (sectors, _) = identify(job, &mut result);
@@ -2196,6 +2203,11 @@ mod tests {
             hidden: None,
         };
         let mut a = blank_result(&job);
+        // An album that couldn't be checked at all, as older versions
+        // cached it: a newer one may accept it.
+        a.reason = "Incomplete album (track numbers not 1..n)".into();
+        assert!(!cached_valid(std::slice::from_ref(&a), &opts));
+        a.verdict = Verdict::Accurate;
         assert!(cached_valid(std::slice::from_ref(&a), &opts));
         a.without_ctdb = true;
         assert!(!cached_valid(std::slice::from_ref(&a), &opts));
