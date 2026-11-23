@@ -1118,6 +1118,7 @@ mod tests {
             dir: dir.clone(),
             title: String::new(),
             tracks: tracks.iter().map(|p| crate::scan::probe_track(p)).collect(),
+            hidden: None,
         };
         let mut pass = Pass::from_entries(track_bounds(&job).unwrap(), Vec::new(), OLD_STRIDE);
         let notes = decode::decode_album(&job.tracks, false, |_, f| pass.push(f));

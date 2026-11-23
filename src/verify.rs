@@ -142,6 +142,10 @@ pub struct AlbumResult {
     /// Set when the disc was identified as an Enhanced CD via CTDB.
     #[serde(default)]
     pub data_track: Option<String>,
+    /// Hidden track one audio in a file of its own: not checked (neither
+    /// database covers it), its length is the pregap before track 1.
+    #[serde(default)]
+    pub hidden_track: Option<PathBuf>,
     /// For albums with ripping errors: whether CTDB knows the disc and has
     /// repair data for it.
     #[serde(default)]
@@ -229,6 +233,7 @@ pub fn internal_error(
         dir: dir.to_path_buf(),
         title,
         tracks: Vec::new(),
+        hidden: None,
     };
     let mut result = blank_result(&job);
     result.reason = format!("Internal error: {what}");
@@ -279,6 +284,7 @@ fn blank_result(job: &AlbumJob) -> AlbumResult {
         mb_disc_id: None,
         mb_tag_mismatch: None,
         data_track: None,
+        hidden_track: job.hidden.as_ref().map(|h| h.path.clone()),
         ctdb_repair: None,
         ctdb_known: false,
         repair_outcome: None,
@@ -336,7 +342,8 @@ fn track_sectors(job: &AlbumJob) -> Vec<u32> {
         .collect()
 }
 
-/// The layout a CD image's CUE sheet gives: a pregap before track 1.
+/// The layout a CD image's CUE sheet or a hidden track's file gives: a
+/// pregap before track 1.
 fn image_layout(job: &AlbumJob) -> Option<TocLayout> {
     let start = job.pregap();
     (start > 0).then_some(TocLayout::Pregap { start })
@@ -1745,6 +1752,7 @@ fn check_eligible(job: &AlbumJob) -> Result<(), String> {
         .iter()
         .filter_map(|t| t.frames)
         .chain(job.tracks.first().and_then(|t| t.image_start))
+        .chain(job.hidden.as_ref().and_then(|h| h.frames))
         .fold(0u64, |a, f| a.saturating_add(f / SECTOR_FRAMES));
     if sectors > MAX_CD_SECTORS {
         return Err("Longer than a CD can hold".into());
@@ -2111,6 +2119,7 @@ mod tests {
             dir: PathBuf::new(),
             title: String::new(),
             tracks: Vec::new(),
+            hidden: None,
         };
         let mut result = blank_result(&job);
         result.tracks = tracks.to_vec();
@@ -2153,6 +2162,7 @@ mod tests {
             dir: PathBuf::new(),
             title: String::new(),
             tracks: Vec::new(),
+            hidden: None,
         };
         let mut a = blank_result(&job);
         a.reason = format!("{CTDB_MATCH}1, offset +0)");
@@ -2183,6 +2193,7 @@ mod tests {
             dir: PathBuf::new(),
             title: String::new(),
             tracks: Vec::new(),
+            hidden: None,
         };
         let mut a = blank_result(&job);
         assert!(cached_valid(std::slice::from_ref(&a), &opts));
