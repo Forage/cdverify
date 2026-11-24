@@ -515,10 +515,14 @@ fn verify_with_inner(
 
     let crc0 = acc0.finish();
     let n = crc0.len();
-    let matched_at_zero = |p: &[Pressing]| {
+    // Matched well enough: a match below --min-confidence can be a few rips
+    // made without the disc's data track or pregap, while its real layout
+    // has many more.
+    let min = opts.min_confidence.max(1);
+    let well_matched_at_zero = |p: &[Pressing]| {
         crc0.iter()
             .enumerate()
-            .all(|(k, c)| find_match(k, c, Some(p)).confidence > 0)
+            .all(|(k, c)| find_match(k, c, Some(p)).confidence >= min)
     };
 
     // Candidate IDs. AccurateRip's ID depends on the real TOC, which the
@@ -532,7 +536,7 @@ fn verify_with_inner(
     }
     if opts.use_ctdb
         && image_layout(job).is_none()
-        && !sets.first().is_some_and(|(_, p)| matched_at_zero(p))
+        && !sets.first().is_some_and(|(_, p)| well_matched_at_zero(p))
     {
         sets.extend(
             find_layouts(db, &sectors)
@@ -545,7 +549,7 @@ fn verify_with_inner(
     // checksums point to. Pass 1 usually covered them; the rest take one
     // more decode.
     let mut offsets: Vec<i64> = Vec::new();
-    for (_, p) in sets.iter().filter(|(_, p)| !matched_at_zero(p)) {
+    for (_, p) in sets.iter().filter(|(_, p)| !well_matched_at_zero(p)) {
         for o in candidate_offsets(p, &windows, windows.tracks(), opts.max_candidates) {
             if !offsets.contains(&o) {
                 offsets.push(o);
@@ -592,16 +596,13 @@ fn verify_with_inner(
             .collect()
     };
 
-    // Keep the ID with the most matching tracks, then the most confidence;
-    // ties go to the audio-only ID.
+    // Keep the ID with the most tracks matching well enough (see
+    // `layout_score`); ties go to the audio-only ID.
     let mut chosen = None;
     let mut chosen_score = None;
     for (layout, p) in sets {
         let eval = evaluate(Some(&p));
-        let score = (
-            eval.iter().filter(|b| b.2.confidence > 0).count(),
-            eval.iter().map(|b| b.2.confidence).sum::<u32>(),
-        );
+        let score = layout_score(eval.iter().map(|b| b.2.confidence), min);
         if chosen_score.is_none_or(|s| score > s) {
             chosen_score = Some(score);
             chosen = Some((layout, p, eval));
@@ -1433,6 +1434,17 @@ fn shift_out_data_track(pressings: &[Pressing]) -> Vec<Pressing> {
         .collect()
 }
 
+/// How well a disc ID's pressings match the rip, from each track's
+/// confidence: the tracks matching with at least `min`, then those matching
+/// at all, then the confidence in all. An ID only a few rips made without the
+/// disc's data track or pregap may match every track once; the real one may
+/// match all but a damaged track many times, and should win.
+fn layout_score(confidences: impl Iterator<Item = u32>, min: u32) -> (usize, usize, u32) {
+    confidences.fold((0, 0, 0), |(good, any, sum), c| {
+        (good + (c >= min) as usize, any + (c > 0) as usize, sum + c)
+    })
+}
+
 /// The checksums (of `crcs`, one per offset) that match `pressings` on the
 /// most tracks, then with the most confidence; the earliest on a tie.
 fn album_offset<'a>(
@@ -1914,6 +1926,17 @@ mod tests {
             status,
             note: None,
         }
+    }
+
+    #[test]
+    fn layouts_are_scored_by_tracks_matching_well() {
+        // Without the data track, one rip matching all 16 tracks; with it,
+        // 31 rips matching all but a damaged track.
+        let audio_only = layout_score([1; 16].into_iter(), 2);
+        let real = layout_score([31; 15].into_iter().chain([0]), 2);
+        assert!(real > audio_only);
+        // Below the minimum on both, more tracks matching still counts.
+        assert!(layout_score([1, 1].into_iter(), 2) > layout_score([1, 0].into_iter(), 2));
     }
 
     #[test]
