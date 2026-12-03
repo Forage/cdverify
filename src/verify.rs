@@ -649,7 +649,7 @@ fn verify_with_inner(
         set(&mut result.tracks[k], k, b);
     }
     // Each track at its own best offset, which is what shows a sample slip.
-    let per_track = result.tracks.clone();
+    let mut per_track = result.tracks.clone();
     // A rip in one piece lines up with AccurateRip at one offset, so every
     // track is judged at the offset most of them match at: a track that
     // matches only somewhere else has gained or lost samples.
@@ -658,6 +658,14 @@ fn verify_with_inner(
         for k in 0..n {
             let m = find_match(k, &c[k], Some(p));
             set(&mut result.tracks[k], k, (*o, c[k], m));
+        }
+        for k in other_pressings_only(p, c) {
+            for t in [&mut result.tracks[k], &mut per_track[k]] {
+                if t.status == TrackStatus::Mismatch {
+                    t.status = TrackStatus::NotInDb;
+                    t.db_crc = None;
+                }
+            }
         }
     }
 
@@ -1297,6 +1305,35 @@ fn ctdb_layout(
     })
 }
 
+/// The tracks (indices) only pressings other than the rip's own have a
+/// checksum for: with `crcs` the rip's checksums at the album's offset, the
+/// rip's own pressings match more than half of the tracks AccurateRip has a
+/// checksum for, and have none for these (a near-silent track some rippers
+/// leave out). They're not in the database, rather than a mismatch against a
+/// different pressing's audio. None if no pressing is clearly the rip's own:
+/// a stray matching track doesn't make one.
+fn other_pressings_only(pressings: &[Pressing], crcs: &[TrackCrc]) -> Vec<usize> {
+    let has = |pr: &Pressing, k: usize| pr.entries.get(k).is_some_and(|e| e.crc != 0);
+    let matched = |pr: &Pressing| {
+        (0..crcs.len())
+            .filter(|&k| has(pr, k) && [crcs[k].v1, crcs[k].v2].contains(&pr.entries[k].crc))
+            .count()
+    };
+    let known = (0..crcs.len())
+        .filter(|&k| pressings.iter().any(|pr| has(pr, k)))
+        .count();
+    let own: Vec<&Pressing> = pressings
+        .iter()
+        .filter(|pr| matched(pr) * 2 > known)
+        .collect();
+    if own.is_empty() {
+        return Vec::new();
+    }
+    (0..crcs.len())
+        .filter(|&k| !own.iter().any(|pr| has(pr, k)))
+        .collect()
+}
+
 /// AccurateRip's verdict on an album from its tracks' statuses, once
 /// AccurateRip knows the album: corrupted, ripping errors, accurate, or
 /// can't check. `data_track` is the layout note (see [`LayoutMatch`]), and
@@ -1926,6 +1963,31 @@ mod tests {
             status,
             note: None,
         }
+    }
+
+    #[test]
+    fn tracks_only_other_pressings_know() {
+        let crc = |k: u32| TrackCrc { v1: k, v2: k };
+        let block = |crcs: &[u32]| Pressing {
+            entries: crcs
+                .iter()
+                .map(|&crc| Entry {
+                    confidence: 4,
+                    crc,
+                    crc450: 0,
+                })
+                .collect(),
+        };
+        // The rip (tracks 1..4) is pressing `own`, which has no checksum for
+        // track 4; only another pressing has one, which the rip doesn't match.
+        let rip = [crc(1), crc(2), crc(3), crc(9)];
+        let own = block(&[1, 2, 3, 0]);
+        let other = block(&[11, 12, 13, 14]);
+        assert_eq!(other_pressings_only(&[other.clone(), own], &rip), vec![3]);
+        // A rip matching another pressing on one stray track has no own
+        // pressing: its mismatches stay mismatches.
+        let stray = block(&[1, 0, 0, 0]);
+        assert!(other_pressings_only(&[other, stray], &rip).is_empty());
     }
 
     #[test]
