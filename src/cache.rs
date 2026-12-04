@@ -294,6 +294,9 @@ mod tests {
 
     fn album(recheck: bool) -> AlbumResult {
         AlbumResult {
+            album: None,
+            album_artist: None,
+            artist: None,
             title: "t".into(),
             dir: "/x".into(),
             verdict: if recheck {

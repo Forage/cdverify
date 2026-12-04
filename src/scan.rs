@@ -99,6 +99,10 @@ pub struct TrackInfo {
     pub disc: Option<u32>,
     pub album: Option<String>,
     pub artist: Option<String>,
+    /// The album artist tag alone (`artist` falls back to the track artist).
+    pub album_artist: Option<String>,
+    /// The track artist tag alone.
+    pub track_artist: Option<String>,
     pub sample_rate: Option<u32>,
     pub bits: Option<u32>,
     pub channels: Option<usize>,
@@ -286,9 +290,18 @@ fn read_tags(rev: &MetadataRevision, info: &mut TrackInfo) {
             Some(StandardTag::TrackTotal(n)) => info.total = Some(*n as u32),
             Some(StandardTag::DiscNumber(n)) => info.disc = Some(*n as u32),
             Some(StandardTag::Album(s)) => info.album = Some(s.to_string()),
-            Some(StandardTag::AlbumArtist(s)) => info.artist = Some(s.to_string()),
-            Some(StandardTag::Artist(s)) if info.artist.is_none() => {
-                info.artist = Some(s.to_string())
+            Some(StandardTag::AlbumArtist(s)) => {
+                info.artist = Some(s.to_string());
+                info.album_artist = Some(s.to_string());
+            }
+            // The first ARTIST, if there are several, as for the title.
+            Some(StandardTag::Artist(s)) => {
+                if info.track_artist.is_none() {
+                    info.track_artist = Some(s.to_string());
+                }
+                if info.artist.is_none() {
+                    info.artist = Some(s.to_string());
+                }
             }
             Some(StandardTag::AccurateRipResult(s)) => info.ar_result = Some(s.to_string()),
             Some(StandardTag::MusicBrainzDiscId(s)) => info.mb_disc_id = Some(s.to_string()),

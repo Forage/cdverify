@@ -125,6 +125,16 @@ pub struct TrackResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlbumResult {
     pub title: String,
+    /// The album tag, if the tracks have one.
+    #[serde(default)]
+    pub album: Option<String>,
+    /// The album artist tag, if the tracks have one (`title` uses the track
+    /// artist without it, which on a compilation is just one of many).
+    #[serde(default)]
+    pub album_artist: Option<String>,
+    /// The track artist, if every track has the same one.
+    #[serde(default)]
+    pub artist: Option<String>,
     pub dir: PathBuf,
     pub verdict: Verdict,
     pub reason: String,
@@ -223,6 +233,15 @@ impl AlbumResult {
     }
 }
 
+/// The track artist all `tracks` share: none if any differs or is missing.
+fn common_artist(tracks: &[crate::scan::TrackInfo]) -> Option<String> {
+    let first = tracks.first()?.track_artist.clone()?;
+    tracks
+        .iter()
+        .all(|t| t.track_artist.as_deref() == Some(first.as_str()))
+        .then_some(first)
+}
+
 /// The result for a folder whose check panicked.
 pub fn internal_error(
     dir: &Path,
@@ -278,6 +297,9 @@ pub type Progress<'a> = &'a mut dyn FnMut(Stage, f32);
 fn blank_result(job: &AlbumJob) -> AlbumResult {
     AlbumResult {
         title: job.title.clone(),
+        album: job.tracks.iter().find_map(|t| t.album.clone()),
+        album_artist: job.tracks.iter().find_map(|t| t.album_artist.clone()),
+        artist: common_artist(&job.tracks),
         dir: job.dir.clone(),
         verdict: Verdict::CannotCheck,
         reason: String::new(),
@@ -2391,6 +2413,24 @@ mod tests {
         let crc = TrackCrc { v1: 8, v2: 1 };
         let m = find_match(0, &crc, Some(&pressings));
         assert_eq!((m.confidence, m.disputed), (2, 3));
+    }
+
+    #[test]
+    fn common_artist_needs_every_track_to_agree() {
+        let track = |a: Option<&str>| crate::scan::TrackInfo {
+            track_artist: a.map(String::from),
+            ..Default::default()
+        };
+        let same = [
+            track(Some("Dropkick Murphys")),
+            track(Some("Dropkick Murphys")),
+        ];
+        assert_eq!(common_artist(&same).as_deref(), Some("Dropkick Murphys"));
+        let split = [track(Some("Dropkick Murphys")), track(Some("The Business"))];
+        assert_eq!(common_artist(&split), None);
+        let untagged = [track(Some("Dropkick Murphys")), track(None)];
+        assert_eq!(common_artist(&untagged), None);
+        assert_eq!(common_artist(&[]), None);
     }
 
     fn track(number: u32, offset: i64, status: TrackStatus) -> TrackResult {
