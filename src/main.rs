@@ -380,7 +380,7 @@ fn check_both(
     progress: verify::Progress<'_>,
 ) -> (verify::AlbumResult, verify::AlbumResult) {
     // CTDB's parity pass shares AccurateRip's first decode.
-    let mut prep = verify::CtdbPrep::new(job, db);
+    let mut prep = verify::CtdbPrep::new(job, db, opts);
     let mut normal = verify::verify_with(job, db, opts, prep.as_mut(), progress);
     // Only this run's mode writes repaired copies: the two modes' CTDB
     // checks can be for different TOCs, and so different repairs.

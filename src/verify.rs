@@ -373,6 +373,7 @@ fn set_mb_id_for_layout(
             let id = disc::musicbrainz_id_leading_data(sectors, audio_start, leadout);
             set_mb_disc_id(job, result, id);
         }
+        TocLayout::DataLast { pregap, .. } if pregap > 0 => set_mb_id(job, result, sectors, pregap),
         TocLayout::DataLast { .. } => {}
     }
 }
@@ -989,12 +990,29 @@ fn verify_ctdb_first_inner(
             return (ar, None);
         }
     };
-    let toc = ctdb_toc(&sectors, layout);
+    let mut layout = layout;
+    let mut toc = ctdb_toc(&sectors, layout);
     let mut analysis = match (prep.pass, prep.notes) {
         (Some(Ok(pass)), Some(notes)) => pass.finish(&notes, db),
         (Some(Err(e)), _) => Err(e),
-        _ => repair::analyze(job, &toc, db, &mut |f| progress(Stage::Check, f)),
+        _ => repair::analyze(
+            job,
+            &toc,
+            db,
+            Some(other_layouts(job, &toc, weak_ctdb_below(opts))),
+            &mut |f| progress(Stage::Check, f),
+        ),
     };
+    // The check compares the entries of every layout CTDB knows the disc
+    // in: the entry that settles it tells the disc's layout (unless a weak
+    // match is distrusted below, which takes the repair's).
+    if let Some(chosen) = analysis.as_ref().ok().and_then(|a| a.toc())
+        && chosen != toc
+    {
+        let offsets = disc::audio_offsets(&sectors);
+        layout = db::layout_from_toc(chosen, &offsets, sectors.iter().sum());
+        toc = chosen.to_string();
+    }
     // A track whose FLAC MD5 doesn't match is Corrupted, as in --ar-first mode,
     // even if its audio matches CTDB: AccurateRip's check reports it.
     let Some((confidence, offset)) = analysis
@@ -1088,6 +1106,10 @@ fn verify_ctdb_first_inner(
             let (mut outcome, mut msg) = match analysis.as_mut() {
                 Ok(a) if ar.verdict == Verdict::RipErrors => {
                     a.distrust_below(weak_ctdb_below(opts));
+                    // The repair may now go to another layout's entry.
+                    if let Some(t) = a.toc() {
+                        ar.ctdb_toc = Some(t.to_string());
+                    }
                     repair::finish(job, a, dest, &[])
                 }
                 _ => (Outcome::Verified, String::new()),
@@ -1157,8 +1179,9 @@ fn verify_ctdb_first_inner(
         return (ar, Some((outcome, msg)));
     }
 
-    // An image's layout comes from its CUE sheet: `identify` covered it.
-    if let Some(layout) = layout.filter(|_| image_layout(job).is_none()) {
+    // An image's layout comes from its CUE sheet (or a hidden track's file):
+    // `identify` covered it, unless CTDB knows more (a data track as well).
+    if let Some(layout) = layout.filter(|l| image_layout(job) != Some(*l)) {
         let (id, note) = layout_id(&sectors, layout);
         result.disc_id = Some(id.file_name());
         result.url = Some(id.url());
@@ -1226,12 +1249,13 @@ pub struct CtdbPrep {
 impl CtdbPrep {
     /// Looks the album up in CTDB, ready to be fed a decode if CTDB knows
     /// the disc. `None` for an album that can't be checked.
-    pub fn new(job: &AlbumJob, db: &Db) -> Option<CtdbPrep> {
+    pub fn new(job: &AlbumJob, db: &Db, opts: &Options) -> Option<CtdbPrep> {
         check_eligible(job).ok()?;
         let mut prep = CtdbPrep::lookup(job, db);
         if let Ok(Some(disc)) = &prep.layout {
             let toc = ctdb_toc(&track_sectors(job), disc.layout());
-            prep.pass = Some(repair::Pass::new(job, &toc, db));
+            let others = other_layouts(job, &toc, weak_ctdb_below(opts));
+            prep.pass = Some(repair::Pass::new(job, &toc, db).map(|p| p.with_others(Some(others))));
         }
         Some(prep)
     }
@@ -1268,6 +1292,19 @@ impl CtdbDisc {
             CtdbDisc::AudioOnly => None,
             CtdbDisc::Layout(layout) => Some(*layout),
         }
+    }
+}
+
+/// The layouts CTDB may know `job` in besides `toc`, for its CTDB check to
+/// compare their entries too; exact matches below `trust` don't settle it.
+pub fn other_layouts(job: &AlbumJob, toc: &str, trust: u32) -> db::OtherLayouts {
+    let sectors = track_sectors(job);
+    db::OtherLayouts {
+        offsets: disc::audio_offsets(&sectors),
+        audio_end: sectors.iter().sum(),
+        known: image_layout(job),
+        toc: toc.to_string(),
+        trust,
     }
 }
 
@@ -1443,11 +1480,19 @@ fn find_layouts(db: &Db, sectors: &[u32]) -> Vec<(LayoutMatch, db::Pressings)> {
 /// describing the layout.
 fn layout_id(sectors: &[u32], layout: TocLayout) -> (DiscId, String) {
     match layout {
-        TocLayout::DataLast { start, leadout } => (
-            DiscId::with_data_track(sectors, start, leadout),
+        TocLayout::DataLast {
+            pregap,
+            start,
+            leadout,
+        } => (
+            DiscId::with_data_track(sectors, pregap, start, leadout),
             format!(
-                "Enhanced CD: data track at sector {start}, {} sectors long (from CTDB)",
-                leadout - start
+                "Enhanced CD: data track at sector {start}, {} sectors long{} (from CTDB)",
+                leadout - start,
+                match pregap {
+                    0 => String::new(),
+                    p => format!("; track 1 at sector {p}"),
+                }
             ),
         ),
         TocLayout::DataFirst {
