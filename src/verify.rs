@@ -659,7 +659,13 @@ fn verify_with_inner(
             let m = find_match(k, &c[k], Some(p));
             set(&mut result.tracks[k], k, (*o, c[k], m));
         }
-        for k in other_pressings_only(p, c) {
+        // Not a track ripped as silence where a pressing has audio: that's
+        // a mismatch (a read failure may leave zeros).
+        let silence = |k: usize| c[k].v1 == 0 && c[k].v2 == 0;
+        for k in other_pressings_only(p, c)
+            .into_iter()
+            .filter(|&k| !silence(k))
+        {
             for t in [&mut result.tracks[k], &mut per_track[k]] {
                 if t.status == TrackStatus::Mismatch {
                     t.status = TrackStatus::NotInDb;
@@ -1346,11 +1352,19 @@ fn ar_verdict(
 ) -> (Verdict, String) {
     let count = |s: TrackStatus| tracks.iter().filter(|t| t.status == s).count();
     let n = tracks.len();
-    // The last track of a data-first disc can't be verified, which is expected.
-    let unverifiable = (data_first
+    // Digital silence can't be in AccurateRip: its checksums are 0, which
+    // AccurateRip never stores (CUETools calls these silent tracks and leaves
+    // them out). Such a track is only not in the database when no pressing
+    // has a checksum for it: see `other_pressings_only`.
+    let silent =
+        |t: &TrackResult| t.status == TrackStatus::NotInDb && t.v1 == Some(0) && t.v2 == Some(0);
+    let silent_tracks = tracks.iter().filter(|t| silent(t)).count();
+    // Nor can the last track of a data-first disc, which is expected.
+    let mixed_mode_last = data_first
         && tracks
             .last()
-            .is_some_and(|t| t.status == TrackStatus::NotInDb)) as usize;
+            .is_some_and(|t| t.status == TrackStatus::NotInDb && !silent(t));
+    let unverifiable = silent_tracks + mixed_mode_last as usize;
     if count(TrackStatus::Corrupted) > 0 {
         (
             Verdict::Corrupted,
@@ -1368,6 +1382,11 @@ fn ar_verdict(
         let mut notes = Vec::new();
         if let Some(o) = tracks.iter().map(|t| t.offset).find(|&o| o != 0) {
             notes.push(format!("pressing offset {o:+}"));
+        }
+        match silent_tracks {
+            0 => {}
+            1 => notes.push("1 silent track".into()),
+            k => notes.push(format!("{k} silent tracks")),
         }
         match (data_track, data_first) {
             (Some(_), true) => notes.push("mixed-mode CD; last track not in AccurateRip".into()),
@@ -2030,6 +2049,20 @@ mod tests {
             Verdict::Accurate
         );
         assert_eq!(v(&mixed).0, Verdict::CannotCheck);
+        // Nor can silence.
+        let silent = || ar_track(NotInDb, 0, 0);
+        assert_eq!(
+            v(&[ok(), silent(), silent()]),
+            (Verdict::Accurate, "Accurate (2 silent tracks)".into())
+        );
+        assert_eq!(v(&[ok(), silent()]).1, "Accurate (1 silent track)");
+        // A silent last track of a mixed-mode CD counts once: with another
+        // track unchecked, the disc can't be called accurate.
+        let low = || ar_track(LowConfidence, 1, 0);
+        assert_eq!(
+            ar_verdict(&[ok(), low(), silent()], Some("Mixed-mode CD"), true, 2).0,
+            Verdict::CannotCheck
+        );
     }
 
     fn track(number: u32, offset: i64, status: TrackStatus) -> TrackResult {
