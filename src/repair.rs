@@ -64,6 +64,22 @@ pub struct CtdbTrack {
     pub fixed: usize,
 }
 
+/// The corrections that turn a rip into a CTDB entry's audio, as worked out
+/// by a check, so that writing the repaired copy later needn't decode the
+/// album again to work them out (kept in the results cache only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct RepairPlan {
+    pub confidence: u32,
+    /// As the parity search finds it (not [`CtdbMatch`]'s sign).
+    pub offset: i64,
+    pub fixes: Vec<Fix>,
+    /// CRC32 of the audio checked, up to each track boundary: writing the
+    /// plan out checks the files still have it (empty in plans cached by
+    /// older versions, which aren't written out but checked again).
+    #[serde(default)]
+    pub bound_crcs: Vec<u32>,
+}
+
 /// What checking a rip against CTDB's parity data found: the outcome, a
 /// description for people, and the entry matched, if any.
 pub type Checked = (Outcome, String, Option<CtdbMatch>);
@@ -391,6 +407,22 @@ impl Analysis {
     pub fn entry(&self) -> Option<CtdbMatch> {
         self.fix_plan()
             .map(|(conf, offset, _)| CtdbMatch::new(conf, offset))
+    }
+
+    /// The most confident repair, for writing it later; none if the rip
+    /// already matches an entry or can't be repaired.
+    pub fn repair_plan(&self) -> Option<RepairPlan> {
+        if self.verified().is_some() {
+            return None;
+        }
+        self.plan
+            .as_ref()
+            .map(|(confidence, offset, fixes)| RepairPlan {
+                confidence: *confidence,
+                offset: *offset,
+                fixes: fixes.clone(),
+                bound_crcs: self.bound_crcs.clone(),
+            })
     }
 
     pub fn repairable(&self) -> bool {
@@ -1063,23 +1095,7 @@ pub fn finish(
     let summary = analysis.summary();
     let entry = analysis.entry();
     let (outcome, msg) = match (dest, analysis.outcome()) {
-        (Some(dest), Outcome::Repairable) => {
-            match write_repaired(job, analysis, dest, &mut |_| {}) {
-                Ok((files, encoder)) => (
-                    Outcome::Repaired,
-                    format!(
-                        "{summary}. Wrote {} repaired file{} to {} ({encoder})",
-                        files.len(),
-                        if files.len() == 1 { "" } else { "s" },
-                        dest.display()
-                    ),
-                ),
-                Err(e) => (
-                    Outcome::Repairable,
-                    format!("{summary}. Writing failed: {e:#}"),
-                ),
-            }
-        }
+        (Some(dest), Outcome::Repairable) => write(job, analysis, dest, &summary, &mut |_| {}),
         (None, Outcome::Repairable) => (
             Outcome::Repairable,
             format!("{summary}; press r to write a repaired copy"),
@@ -1087,6 +1103,66 @@ pub fn finish(
         (_, outcome) => (outcome, summary),
     };
     (outcome, msg, entry)
+}
+
+/// Writes the repaired copy an analysis plans, with its outcome and message.
+fn write(
+    job: &AlbumJob,
+    analysis: &Analysis,
+    dest: &Path,
+    summary: &str,
+    progress: &mut dyn FnMut(f32),
+) -> (Outcome, String) {
+    match write_repaired(job, analysis, dest, progress) {
+        Ok((files, encoder)) => (
+            Outcome::Repaired,
+            format!(
+                "{summary}. Wrote {} repaired file{} to {} ({encoder})",
+                files.len(),
+                if files.len() == 1 { "" } else { "s" },
+                dest.display()
+            ),
+        ),
+        Err(e) => (
+            Outcome::Repairable,
+            format!("{summary}. Writing failed: {e:#}"),
+        ),
+    }
+}
+
+/// Writes the repaired copy of an album from a plan an earlier check worked
+/// out (its files unchanged since), without decoding it to work the
+/// corrections out again.
+pub fn write_planned(
+    job: &AlbumJob,
+    plan: &RepairPlan,
+    dest: &Path,
+    progress: &mut dyn FnMut(f32),
+) -> Checked {
+    let bounds = match track_bounds(job) {
+        Ok(b) => b,
+        Err(e) => return failed(&e),
+    };
+    let analysis = Analysis {
+        entry_tocs: Vec::new(),
+        plan_index: Some(0),
+        track_matches: Vec::new(),
+        toc_totals: Vec::new(),
+        track_crc_tocs: Vec::new(),
+        statuses: vec![EntryStatus::Repairable {
+            confidence: plan.confidence,
+            offset: plan.offset,
+            samples: plan.fixes.len(),
+            tracks: affected_tracks(&bounds, &plan.fixes),
+        }],
+        md5_mismatch: false,
+        plan: Some((plan.confidence, plan.offset, plan.fixes.clone())),
+        bounds,
+        bound_crcs: plan.bound_crcs.clone(),
+        distrust_below: 0,
+    };
+    let (outcome, msg) = write(job, &analysis, dest, &analysis.summary(), progress);
+    (outcome, msg, analysis.entry())
 }
 
 /// Where repaired copies of an album in `dir` go: `out` mirrors the library.

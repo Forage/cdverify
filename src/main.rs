@@ -233,6 +233,7 @@ fn without_repair(album: &verify::AlbumResult, min_confidence: u32) -> verify::A
     }
     album.repair = None;
     album.ctdb_match = None;
+    album.repair_plan = None;
     // Whatever is built on it is checked against CTDB this run.
     album.cached = false;
     album
@@ -242,6 +243,10 @@ fn without_repair(album: &verify::AlbumResult, min_confidence: u32) -> verify::A
 /// album with `check_all`), writing repaired copies when `--repair` is given
 /// and `write` is set (this run is in --ar-first mode: only the run's own mode
 /// writes, so the two modes never write different repairs to one place).
+/// `known`: the outcome of a CTDB check already made for the album's TOC.
+/// `plan`: the CTDB-first check's repair plan, with the TOC it's for. For
+/// the album's own TOC it writes the copy without a check; it's kept for a
+/// later --repair if the album stays repairable to the same entry.
 #[expect(
     clippy::too_many_arguments,
     reason = "worker plumbing, called from one place"
@@ -254,6 +259,7 @@ fn maybe_repair(
     ro: &RepairOptions,
     write: bool,
     known: Option<repair::Checked>,
+    plan: Option<(&str, &repair::RepairPlan)>,
     progress: verify::Progress<'_>,
 ) {
     // Already checked against CTDB (CTDB first).
@@ -269,7 +275,16 @@ fn maybe_repair(
             .as_ref()
             .filter(|_| write)
             .map(|o| repair::destination(o, root, &job.dir));
-        let (outcome, msg, entry) = known.unwrap_or_else(|| {
+        // The CTDB-first check's plan for this TOC writes the copy without
+        // checking the album again.
+        let planned = || {
+            let plan = plan.filter(|(t, _)| *t == toc).map(|(_, p)| p);
+            let (plan, dest) = plan.zip(dest.as_deref())?;
+            Some(repair::write_planned(job, plan, dest, &mut |f| {
+                progress(verify::Stage::Repair, f)
+            }))
+        };
+        let (outcome, msg, entry) = known.or_else(planned).unwrap_or_else(|| {
             let distrust = match album.verdict {
                 verify::Verdict::RipErrors => ro.weak_below,
                 _ => 0,
@@ -294,6 +309,13 @@ fn maybe_repair(
         }
         if let Some(recheck) = outcome.recheck() {
             album.recheck = recheck;
+        }
+        // Not written (yet): the plan for this entry is kept for --repair.
+        if outcome == repair::Outcome::Repairable {
+            album.repair_plan = plan
+                .map(|(_, p)| p)
+                .filter(|p| entry == Some(repair::CtdbMatch::new(p.confidence, p.offset)))
+                .cloned();
         }
         album.repair_outcome = Some(outcome);
         album.repair = Some(msg);
@@ -329,7 +351,7 @@ fn check_album(
             }
             false => verify::verify(job, db, opts, progress),
         };
-        maybe_repair(&mut album, job, root, db, ro, true, None, progress);
+        maybe_repair(&mut album, job, root, db, ro, true, None, None, progress);
         return (album, None);
     }
     // With the other mode cached, only this run's mode is checked, and
@@ -352,7 +374,8 @@ fn check_album(
         }
         (Some(inverted), false) => {
             let mut normal = verify::verify(job, db, opts, progress);
-            maybe_repair(&mut normal, job, root, db, ro, true, None, progress);
+            let plan = plan_for(&inverted);
+            maybe_repair(&mut normal, job, root, db, ro, true, None, plan, progress);
             (normal, inverted)
         }
         (None, _) => check_both(job, root, db, opts, dest.as_deref(), ro, progress),
@@ -428,14 +451,24 @@ fn check_both(
     let (inverted, checked) =
         verify::verify_ctdb_first(job, db, opts, dest, Some(&normal), prep, progress);
     // --ar-first mode's CTDB check is the same one if it's for the same TOC.
-    // In --ar-first mode with --repair, a repairable album is checked again to
-    // write its copy (a rare second decode).
+    // In --ar-first mode with --repair, a repairable album's copy is written
+    // from that check's plan, or else the album is checked again to write it
+    // (a rare second decode).
     let write = !opts.ctdb_first;
     let known = checked
         .filter(|_| inverted.ctdb_toc == normal.ctdb_toc)
         .filter(|(o, ..)| !(write && ro.out.is_some() && *o == repair::Outcome::Repairable));
-    maybe_repair(&mut normal, job, root, db, ro, write, known, progress);
+    let plan = plan_for(&inverted);
+    maybe_repair(&mut normal, job, root, db, ro, write, known, plan, progress);
     (normal, inverted)
+}
+
+/// The CTDB-first check's repair plan and the TOC it's for (which may be
+/// another layout than the one --ar-first mode starts from).
+fn plan_for(inverted: &verify::AlbumResult) -> Option<(&str, &repair::RepairPlan)> {
+    let plan = inverted.repair_plan.as_ref()?;
+    let toc = inverted.ctdb_toc.as_deref()?;
+    (inverted.repair_outcome == Some(repair::Outcome::Repairable)).then_some((toc, plan))
 }
 
 #[expect(
@@ -579,24 +612,25 @@ fn check_folder(
         ctdb_first: !opts.ctdb_first,
         ..*opts
     };
-    let cached = |other: bool| {
+    let lookup = |other: bool| {
         let (c, s) = prior.zip(stamps.as_ref())?;
         let (albums, o) = match other {
             true => (c.get_other(dir, s)?, &other_opts),
             false => (c.get(dir, s)?, opts),
         };
-        // A repairable album gets its repaired copy written when --repair
-        // is given, as does a repaired one whose copy isn't in that folder
-        // (another --repair folder, or one since deleted).
-        let unrepaired = ro.out.as_ref().is_some_and(|out| {
-            albums.iter().any(|a| match a.repair_outcome {
-                Some(repair::Outcome::Repairable) => true,
-                Some(repair::Outcome::Repaired) => !has_repaired_copy(a, out, root),
-                _ => false,
-            })
-        });
-        (verify::cached_valid(&albums, o) && !unrepaired).then_some(albums)
+        verify::cached_valid(&albums, o).then_some(albums)
     };
+    // A repairable album gets its repaired copy written when --repair is
+    // given, as does a repaired one whose copy isn't in that folder (another
+    // --repair folder, or one since deleted).
+    let unrepaired = |a: &verify::AlbumResult| {
+        ro.out.as_ref().is_some_and(|out| match a.repair_outcome {
+            Some(repair::Outcome::Repairable) => true,
+            Some(repair::Outcome::Repaired) => !has_repaired_copy(a, out, root),
+            _ => false,
+        })
+    };
+    let cached = |other: bool| lookup(other).filter(|albums| !albums.iter().any(unrepaired));
     // This mode's cached results are enough. The other mode is only filled
     // in for folders that get scanned anyway: one missing from the cache
     // needs rechecking (e.g. an album AccurateRip doesn't know), which is
@@ -617,6 +651,71 @@ fn check_folder(
             dir: dir.to_path_buf(),
             stamps,
             from_cache: true,
+            albums,
+            other,
+        };
+    }
+    // Repairable albums whose corrections are cached only need their copies
+    // written: no decode to work the corrections out again.
+    if let Some(out) = &ro.out
+        && let Some(mut albums) = lookup(false).filter(|albums| {
+            albums.iter().any(unrepaired)
+                && albums.iter().filter(|a| unrepaired(a)).all(|a| {
+                    a.repair_plan
+                        .as_ref()
+                        .is_some_and(|p| !p.bound_crcs.is_empty())
+                })
+        })
+    {
+        let label = dir.trim_prefix(root).display().to_string();
+        let _ = tx.send(Event::Started {
+            worker,
+            dir: dir.to_path_buf(),
+            label,
+        });
+        let jobs = scan::group(dir, scan::probe_files(files));
+        // Progress covers the folder: each album its share.
+        let count = albums.iter().filter(|a| unrepaired(a)).count().max(1);
+        for (i, album) in albums.iter_mut().filter(|a| unrepaired(a)).enumerate() {
+            let Some(job) = jobs.iter().find(|j| j.title == album.title) else {
+                continue;
+            };
+            let Some(plan) = album.repair_plan.take() else {
+                continue;
+            };
+            let dest = repair::destination(out, root, &job.dir);
+            let mut progress = |frac: f32| {
+                let _ = tx.send(Event::Progress {
+                    worker,
+                    stage: verify::Stage::Repair,
+                    frac: (i as f32 + frac) / count as f32,
+                });
+            };
+            let mut write = || repair::write_planned(job, &plan, &dest, &mut progress);
+            let (outcome, msg, _) = match json {
+                true => decode::with_track_hook(track_hook(tx, worker, dir, job), write),
+                false => write(),
+            };
+            if outcome == repair::Outcome::Repaired {
+                album.reason = album.reason.replacen(
+                    repair::Outcome::Repairable.verdict_note(),
+                    outcome.verdict_note(),
+                    1,
+                );
+            } else {
+                // Writing failed: the plan is still good for another try.
+                album.repair_plan = Some(plan);
+            }
+            album.repair_outcome = Some(outcome);
+            album.repair = Some(msg);
+            album.cached = false;
+        }
+        let other = both.then(|| lookup(true)).flatten();
+        return Event::Done {
+            worker,
+            dir: dir.to_path_buf(),
+            stamps,
+            from_cache: false,
             albums,
             other,
         };
