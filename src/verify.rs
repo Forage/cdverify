@@ -697,57 +697,20 @@ fn verify_with_inner(
         })
         .collect();
 
-    let count = |s: TrackStatus| result.tracks.iter().filter(|t| t.status == s).count();
-    let n = result.tracks.len();
-    // The last track of a data-first disc can't be verified, which is expected.
-    let unverifiable = (data_first
-        && result
-            .tracks
-            .last()
-            .is_some_and(|t| t.status == TrackStatus::NotInDb)) as usize;
-    (result.verdict, result.reason) = if count(TrackStatus::Corrupted) > 0 {
-        (
-            Verdict::Corrupted,
-            format!("{} of {n} tracks corrupted", count(TrackStatus::Corrupted)),
-        )
-    } else if let (None, Err(e)) = (&pressings, &lookup) {
-        (Verdict::CannotCheck, format!("{AR_LOOKUP_FAILED}: {e}"))
-    } else if pressings.as_ref().is_none_or(|p| p.is_empty()) {
-        (Verdict::NotFound, "Not in AccurateRip database".into())
-    } else if count(TrackStatus::Mismatch) > 0 {
-        (
-            Verdict::RipErrors,
-            format!(
-                "{} of {n} tracks do not match",
-                count(TrackStatus::Mismatch)
-            ),
-        )
-    } else if count(TrackStatus::Accurate) + unverifiable == n {
-        let mut notes = Vec::new();
-        if let Some(o) = result.tracks.iter().map(|t| t.offset).find(|&o| o != 0) {
-            notes.push(format!("pressing offset {o:+}"));
+    (result.verdict, result.reason) = match ar_verdict(
+        &result.tracks,
+        result.data_track.as_deref(),
+        data_first,
+        opts.min_confidence,
+    ) {
+        corrupted @ (Verdict::Corrupted, _) => corrupted,
+        _ if let (None, Err(e)) = (&pressings, &lookup) => {
+            (Verdict::CannotCheck, format!("{AR_LOOKUP_FAILED}: {e}"))
         }
-        match (&result.data_track, data_first) {
-            (Some(_), true) => notes.push("mixed-mode CD; last track not in AccurateRip".into()),
-            (Some(n), false) if n.starts_with("Enhanced") => notes.push("Enhanced CD".into()),
-            (Some(_), false) => notes.push("track 1 pregap".into()),
-            (None, _) => {}
+        _ if pressings.as_ref().is_none_or(|p| p.is_empty()) => {
+            (Verdict::NotFound, "Not in AccurateRip database".into())
         }
-        let reason = match notes.is_empty() {
-            true => "Accurate".to_string(),
-            false => format!("Accurate ({})", notes.join("; ")),
-        };
-        (Verdict::Accurate, reason)
-    } else {
-        let low = count(TrackStatus::LowConfidence);
-        let missing = count(TrackStatus::NotInDb);
-        (
-            Verdict::CannotCheck,
-            format!(
-                "{low} tracks below confidence {}, {missing} not in database",
-                opts.min_confidence
-            ),
-        )
+        verdict => verdict,
     };
     if matches!(result.verdict, Verdict::RipErrors | Verdict::Accurate)
         && let Some((diagnosis, slip)) = sample_slip(&per_track, &matching)
@@ -1333,6 +1296,62 @@ fn ctdb_layout(
     })
 }
 
+/// AccurateRip's verdict on an album from its tracks' statuses, once
+/// AccurateRip knows the album: corrupted, ripping errors, accurate, or
+/// can't check. `data_track` is the layout note (see [`LayoutMatch`]), and
+/// on a `data_first` disc the last track can't be in AccurateRip.
+fn ar_verdict(
+    tracks: &[TrackResult],
+    data_track: Option<&str>,
+    data_first: bool,
+    min_confidence: u32,
+) -> (Verdict, String) {
+    let count = |s: TrackStatus| tracks.iter().filter(|t| t.status == s).count();
+    let n = tracks.len();
+    // The last track of a data-first disc can't be verified, which is expected.
+    let unverifiable = (data_first
+        && tracks
+            .last()
+            .is_some_and(|t| t.status == TrackStatus::NotInDb)) as usize;
+    if count(TrackStatus::Corrupted) > 0 {
+        (
+            Verdict::Corrupted,
+            format!("{} of {n} tracks corrupted", count(TrackStatus::Corrupted)),
+        )
+    } else if count(TrackStatus::Mismatch) > 0 {
+        (
+            Verdict::RipErrors,
+            format!(
+                "{} of {n} tracks do not match",
+                count(TrackStatus::Mismatch)
+            ),
+        )
+    } else if count(TrackStatus::Accurate) + unverifiable == n {
+        let mut notes = Vec::new();
+        if let Some(o) = tracks.iter().map(|t| t.offset).find(|&o| o != 0) {
+            notes.push(format!("pressing offset {o:+}"));
+        }
+        match (data_track, data_first) {
+            (Some(_), true) => notes.push("mixed-mode CD; last track not in AccurateRip".into()),
+            (Some(n), false) if n.starts_with("Enhanced") => notes.push("Enhanced CD".into()),
+            (Some(_), false) => notes.push("track 1 pregap".into()),
+            (None, _) => {}
+        }
+        let reason = match notes.is_empty() {
+            true => "Accurate".to_string(),
+            false => format!("Accurate ({})", notes.join("; ")),
+        };
+        (Verdict::Accurate, reason)
+    } else {
+        let low = count(TrackStatus::LowConfidence);
+        let missing = count(TrackStatus::NotInDb);
+        (
+            Verdict::CannotCheck,
+            format!("{low} tracks below confidence {min_confidence}, {missing} not in database"),
+        )
+    }
+}
+
 /// Looks up the data track of an Enhanced CD in CTDB and returns the first
 /// resulting AccurateRip ID that the database knows.
 struct LayoutMatch {
@@ -1880,6 +1899,53 @@ fn candidate_offsets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A track for [`ar_verdict`]: its status, AccurateRip checksums and
+    /// offset.
+    fn ar_track(status: TrackStatus, crc: u32, offset: i64) -> TrackResult {
+        TrackResult {
+            number: 0,
+            path: PathBuf::new(),
+            v1: Some(crc),
+            v2: Some(crc),
+            db_crc: None,
+            confidence: 0,
+            offset,
+            status,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn ar_verdicts() {
+        use TrackStatus::*;
+        let v = |t: &[TrackResult]| ar_verdict(t, None, false, 2);
+        let ok = || ar_track(Accurate, 1, 0);
+        assert_eq!(v(&[ok(), ok()]), (Verdict::Accurate, "Accurate".into()));
+        assert_eq!(v(&[ok(), ar_track(Mismatch, 1, 0)]).0, Verdict::RipErrors);
+        assert_eq!(
+            v(&[ar_track(Mismatch, 1, 0), ar_track(Corrupted, 1, 0)]).0,
+            Verdict::Corrupted
+        );
+        assert_eq!(
+            v(&[ok(), ar_track(LowConfidence, 1, 0)]),
+            (
+                Verdict::CannotCheck,
+                "1 tracks below confidence 2, 0 not in database".into()
+            )
+        );
+        assert_eq!(
+            v(&[ar_track(Accurate, 1, 18)]).1,
+            "Accurate (pressing offset +18)"
+        );
+        // A mixed-mode CD's last track can't be in AccurateRip.
+        let mixed = [ok(), ar_track(NotInDb, 1, 0)];
+        assert_eq!(
+            ar_verdict(&mixed, Some("Mixed-mode CD"), true, 2).0,
+            Verdict::Accurate
+        );
+        assert_eq!(v(&mixed).0, Verdict::CannotCheck);
+    }
 
     fn track(number: u32, offset: i64, status: TrackStatus) -> TrackResult {
         TrackResult {
