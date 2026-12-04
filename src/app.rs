@@ -20,6 +20,7 @@ pub enum Event {
     Total(usize),
     Started {
         worker: usize,
+        dir: PathBuf,
         label: String,
     },
     Progress {
@@ -149,7 +150,7 @@ impl App {
     pub fn handle(&mut self, ev: Event) {
         match ev {
             Event::Total(n) => self.total = Some(n),
-            Event::Started { worker, label } => {
+            Event::Started { worker, label, .. } => {
                 self.active.insert(
                     worker,
                     Active {

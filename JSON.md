@@ -1,0 +1,112 @@
+# JSON output
+
+`cdverify --json DIR` runs like `--headless`, but prints progress and results
+on standard output as [JSON Lines](https://jsonlines.org/): one JSON object
+per line, each with a `type` field. It's meant for programs that run
+cdverify, such as a graphical front end. The report file (`--report`) is
+written as usual at the end.
+
+Lines appear as soon as there's something to say, so a program can show
+progress while the run goes on. To cancel a run, end the process. The cache
+is written when the run ends, so the results of a run that's ended aren't
+kept: the next run checks those folders again.
+
+## Versioning
+
+The first line, `hello`, carries `schema`, the version of this format
+(currently 1). It goes up when a field is removed or changes meaning. New
+event types and new fields don't change it, so readers should ignore what
+they don't know.
+
+## Events
+
+| `type` | When | Fields |
+|---|---|---|
+| `hello` | First line | `schema`, `version` (cdverify's), `root` (the library folder, canonicalized), `mode` (`ctdb-first`, `ar-first`, `ctdb-only` or `ar-only`), `repair` (the `--repair` folder or `null`) |
+| `total` | Once the library has been scanned | `folders`: the number of folders to check |
+| `started` | A worker starts checking a folder that isn't in the cache | `worker`, `dir`, `label` (`dir` relative to the library) |
+| `progress` | While a folder is checked, at most once per percent | `worker`, `dir`, `stage` (see below), `fraction` (0 to 1, for the whole folder) |
+| `album` | For each album found in a folder | `dir`, `from_cache`, `album` (see below), `other_mode` (the same album checked in the other mode, or `null`) |
+| `folder` | A folder is done, after its `album` lines | `worker`, `dir`, `from_cache` |
+| `warning` | Something went wrong that doesn't stop the run, such as a failed cache write | `message` |
+| `finished` | Last line, once the report is written | `complete` (`false` if the workers stopped before every folder was checked), `folders`, `from_cache` (how many folders came from the cache), `report`, `text_report` (paths as given) |
+
+`stage` is what the check of an album is doing: `check` (the first decode),
+`offsets` (AccurateRip checksums at other pressings' offsets), `realign`
+(realigning a sample slip) or `repair` (checking against CTDB's repair data,
+or writing repaired copies). Each stage goes over the album's audio from the
+start, so `fraction` goes back when one starts, or when a stage runs again.
+
+Folders that come from the cache get no `started` or `progress` lines, only
+their `album` lines and `folder`. With `--skip-non-cd`, albums that aren't
+lossless 44.1 kHz/16-bit audio get no `album` line.
+
+The exit status is 0 if every folder was checked and 1 otherwise. If the
+reader closes standard output, the run stops: what was checked so far is
+saved in the cache, and the exit status is 1 unless every folder was already
+checked. If cdverify
+can't start (a bad argument, a library folder that doesn't exist), or can't
+write the report, it prints an error on standard error, without a `finished`
+line.
+
+## The other mode
+
+Unless `--no-ctdb` or `--ctdb-only` is given, cdverify checks each album in
+both modes (AccurateRip first, the default, and `--ctdb-first`) and caches both
+results; see `--cache` in the README. `album` lines carry both: `album` is the
+result in the run's mode (`hello`'s `mode`), `other_mode` the result in the
+other one.
+
+That matters most in CTDB-first mode (`--ctdb-first`): an album that matches
+CTDB is accurate without AccurateRip's per-track results, which are in
+`other_mode` (its tracks' `confidence` and `offset`).
+
+`other_mode` is `null` when the other mode wasn't checked: with `--no-ctdb`
+or `--ctdb-only`, and for a folder whose other result isn't in the cache.
+
+## Albums
+
+`album` lines carry the same object as each entry of the JSON report:
+
+| Field | Meaning |
+|---|---|
+| `title` | Album title (`Artist - Album`, from the tags or the folder name) |
+| `album` | The album tag, or `null` |
+| `album_artist` | The album artist tag, or `null`. `title` falls back to the track artist without it, which on a compilation is just one of many |
+| `artist` | The track artist, if every track has the same one, else `null` (a compilation or a split release) |
+| `dir` | The album's folder |
+| `verdict` | `Accurate`, `RipErrors`, `Corrupted` (a file's audio doesn't match its FLAC MD5), `NotFound` or `CannotCheck` |
+| `reason` | The verdict's explanation, in English, for people |
+| `disc_id`, `url` | The AccurateRip disc ID (`dBAR-….bin`) and its URL |
+| `pressings` | Number of AccurateRip result blocks for the disc |
+| `tracks` | Per-track results (see below) |
+| `recheck` | The result may change on a later run, so it isn't cached |
+| `cached` | Loaded from the results cache rather than checked this run |
+| `mb_disc_id` | MusicBrainz disc ID of the reconstructed TOC |
+| `mb_tag_mismatch` | A `MUSICBRAINZ_DISCID` tag that differs from `mb_disc_id` |
+| `data_track` | Note on a data track or track 1 pregap, when one was found |
+| `hidden_track` | The file of hidden track one audio (numbered 0, as whipper saves it), or `null`. It's left out of the album and not checked, since neither database covers it; its length is the pregap before track 1 |
+| `ctdb_repair` | For rips with errors: whether CTDB knows the disc and has repair data |
+| `ctdb_known` | CTDB has entries for this disc |
+| `repair_outcome` | Result of the CTDB parity check, if one ran: `Verified` (matches a CTDB entry exactly), `Repairable`, `Repaired` (a repaired copy was written), `NotRepairable`, `Blind` (matches a CTDB entry exactly, but AccurateRip finds errors in tracks reaching into the start or end of the disc, which CTDB's checksum leaves out: CTDB can't confirm or repair them) or `Failed` |
+| `ctdb_toc` | The disc's TOC in CTDB's notation |
+| `repair` | What the CTDB check found, in English, for people |
+| `diagnosis` | Explanation of a ripping error, such as a sample slip |
+| `slip` | The sample slip `diagnosis` describes: `first` and `last` (0-based indexes of the affected tracks) and `shift` (samples) |
+| `ctdb_first`, `ctdb_only`, `without_ctdb` | The mode the album was checked in |
+| `offset_range` | `--offset-range` of the check |
+
+Each entry of `tracks`:
+
+| Field | Meaning |
+|---|---|
+| `number` | Track number |
+| `path` | The track's file |
+| `v1`, `v2` | AccurateRip v1 and v2 checksums of the track |
+| `db_crc` | The matching AccurateRip checksum, or the most confident one if none matches |
+| `confidence` | How many AccurateRip submissions match (v1 and v2 together) |
+| `offset` | The pressing offset the track was judged at, in samples |
+| `status` | `Accurate`, `AccurateTag` (from a dBpoweramp `ACCURATERIPRESULT` tag), `AccurateCtdb` (the whole rip matches CTDB), `LowConfidence`, `Mismatch`, `NotInDb`, `Corrupted` or `Unchecked` |
+| `note` | A problem with the track, if any |
+
+Checksums are unsigned 32-bit numbers. Missing values are `null`.
