@@ -24,6 +24,27 @@ use crate::disc::SECTOR_FRAMES;
 use crate::flacout;
 use crate::parity::{self, Fix, Geometry, MAX_NPAR, ParityEncoder};
 use crate::scan::AlbumJob;
+
+/// The CTDB entry a rip matches, or that its repair matches: the entry's
+/// confidence, and the pressing offset at which the rip lines up with it, in
+/// samples. The offset has AccurateRip's sign (see [`crate::crc::OffsetAccum`]):
+/// positive when the rip's audio is later than the entry's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct CtdbMatch {
+    pub confidence: u32,
+    pub offset: i64,
+}
+
+impl CtdbMatch {
+    /// From an offset as the parity search finds it, which has the opposite
+    /// sign.
+    pub fn new(confidence: u32, parity_offset: i64) -> CtdbMatch {
+        CtdbMatch {
+            confidence,
+            offset: -parity_offset,
+        }
+    }
+}
 use crate::slip::{Realign, Slip};
 
 /// What one CTDB entry says about the rip.
@@ -114,6 +135,7 @@ pub struct Analysis {
 impl Analysis {
     pub fn summary(&self) -> String {
         if let Some((confidence, offset)) = self.verified() {
+            let offset = CtdbMatch::new(confidence, offset).offset;
             return format!(
                 "Matches CTDB exactly (confidence {confidence}, offset {offset:+}): the rip is \
                  correct for that version of the disc, so there's nothing to repair"
@@ -714,6 +736,7 @@ pub fn finish(
         blind.is_empty(),
     ) {
         let total = analysis.bounds.last().copied().unwrap_or(0);
+        let offset = CtdbMatch::new(conf, offset).offset;
         return (
             Outcome::Blind,
             format!(
@@ -1009,6 +1032,15 @@ fn crc32_shift(mut crc: u32, mut len: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctdb_match_offset_has_accuraterips_sign() {
+        // David Ford's Let the Hard Times Roll: AccurateRip finds the rip at
+        // pressing offset +18, CTDB's parity search at -18.
+        let m = CtdbMatch::new(19, -18);
+        assert_eq!(m.offset, 18);
+        assert_eq!(m.confidence, 19);
+    }
 
     /// An analysis whose rip matches one entry exactly, with that entry's
     /// CRC32 covering frames `window` of tracks starting at `bounds`.

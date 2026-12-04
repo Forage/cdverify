@@ -1151,6 +1151,7 @@ pub fn verify_ctdb_first(
         t.status = TrackStatus::AccurateCtdb;
     }
     result.verdict = Verdict::Accurate;
+    let offset = repair::CtdbMatch::new(confidence, offset).offset;
     result.reason = format!("{CTDB_MATCH}{confidence}, offset {offset:+}){corroboration}");
     result.ctdb_known = true;
     result.ctdb_toc = Some(toc);
