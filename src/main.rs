@@ -204,8 +204,9 @@ fn wants_repair(album: &verify::AlbumResult, ro: &RepairOptions) -> bool {
 
 /// Undoes [`maybe_repair`] on a cached result, so it can be reused as the
 /// AccurateRip half of a CTDB-first check.
-fn without_repair(album: &verify::AlbumResult) -> verify::AlbumResult {
+fn without_repair(album: &verify::AlbumResult, min_confidence: u32) -> verify::AlbumResult {
     let mut album = album.clone();
+    verify::undo_ctdb_outvote(&mut album, min_confidence);
     if let Some(outcome) = album.repair_outcome.take() {
         let note = format!("; {}", outcome.verdict_note());
         album.reason = album.reason.trim_suffix(&note).to_string();
@@ -267,7 +268,10 @@ fn maybe_repair(
                 &mut |f| progress(verify::Stage::Repair, f),
             )
         });
-        if album.verdict == verify::Verdict::RipErrors || album.slip.is_some() {
+        let outvoted = outcome == repair::Outcome::Verified
+            && repair::exact_match(&msg)
+                .is_some_and(|m| verify::ctdb_outvotes(album, m, ro.weak_below));
+        if !outvoted && (album.verdict == verify::Verdict::RipErrors || album.slip.is_some()) {
             album.reason = format!("{}; {}", album.reason, outcome.verdict_note());
         }
         if let Some(recheck) = outcome.recheck() {
@@ -314,7 +318,7 @@ fn check_album(
     let (normal, inverted) = match (other, opts.ctdb_first) {
         (Some(normal), true) => {
             // A result from CTDB has no AccurateRip check in it to reuse.
-            let ar = (!normal.ar_unknown).then(|| without_repair(&normal));
+            let ar = (!normal.ar_unknown).then(|| without_repair(&normal, opts.min_confidence));
             let inverted = verify::verify_ctdb_first(
                 job,
                 db,

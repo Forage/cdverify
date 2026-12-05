@@ -72,6 +72,18 @@ pub enum EntryStatus {
     },
 }
 
+/// How [`Analysis::summary`] starts for an exact match, before its
+/// confidence.
+const EXACT_MATCH: &str = "Matches CTDB exactly (confidence ";
+
+/// The confidence and offset of the exact match a [`Outcome::Verified`]
+/// check's message describes.
+pub fn exact_match(msg: &str) -> Option<(u32, i64)> {
+    let (conf, rest) = msg.strip_prefix(EXACT_MATCH)?.split_once(", offset ")?;
+    let offset = rest.split_once(')')?.0;
+    Some((conf.parse().ok()?, offset.parse().ok()?))
+}
+
 /// The overall result of checking a rip against CTDB's parity data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum Outcome {
@@ -141,7 +153,7 @@ impl Analysis {
         if let Some((confidence, offset)) = self.verified() {
             let offset = CtdbMatch::new(confidence, offset).offset;
             return format!(
-                "Matches CTDB exactly (confidence {confidence}, offset {offset:+}): the rip is \
+                "{EXACT_MATCH}{confidence}, offset {offset:+}): the rip is \
                  correct for that version of the disc, so there's nothing to repair"
             );
         }
@@ -1150,6 +1162,17 @@ fn crc32_shift(mut crc: u32, mut len: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_match_reads_summary() {
+        let msg = format!("{EXACT_MATCH}4, offset -18): the rip is correct");
+        assert_eq!(exact_match(&msg), Some((4, -18)));
+        assert_eq!(
+            exact_match("Matches CTDB exactly (confidence 7, offset +0)"),
+            Some((7, 0))
+        );
+        assert_eq!(exact_match("Repairable: 5 samples differ"), None);
+    }
 
     #[test]
     fn ctdb_match_offset_has_accuraterips_sign() {

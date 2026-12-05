@@ -115,6 +115,11 @@ pub struct TrackResult {
     pub offset: i64,
     pub status: TrackStatus,
     pub note: Option<String>,
+    /// On a mismatch, the total AccurateRip confidence of the checksums the
+    /// track disagrees with: how much evidence says the rip is wrong (`None`
+    /// for older cache entries).
+    #[serde(default)]
+    pub disputed: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +319,7 @@ fn blank_result(job: &AlbumJob) -> AlbumResult {
                 offset: 0,
                 status: TrackStatus::Unchecked,
                 note: t.problem.clone(),
+                disputed: None,
             })
             .collect(),
     }
@@ -645,6 +651,7 @@ fn verify_with_inner(
         } else {
             TrackStatus::Mismatch
         };
+        t.disputed = (t.status == TrackStatus::Mismatch).then_some(m.disputed);
     };
     for (k, b) in best.into_iter().enumerate() {
         set(&mut result.tracks[k], k, b);
@@ -671,6 +678,7 @@ fn verify_with_inner(
                 if t.status == TrackStatus::Mismatch {
                     t.status = TrackStatus::NotInDb;
                     t.db_crc = None;
+                    t.disputed = None;
                 }
             }
         }
@@ -813,6 +821,78 @@ fn unchecked_weak_ctdb(a: &AlbumResult, opts: &Options) -> bool {
 const UNKNOWN_LENGTH: &str = "Unknown track length";
 const NOT_IN_CTDB: &str = "; not in CTDB";
 
+/// What an album AccurateRip finds errors in says once CTDB outvotes it.
+const CTDB_OUTVOTES: &str = "AccurateRip outvoted:";
+
+/// Settles an album AccurateRip finds errors in that matches CTDB exactly
+/// (`ctdb`, the confidence and offset of the match, as
+/// [`repair::exact_match`](crate::repair::exact_match) gives them) as accurate, if CTDB's
+/// confidence is at least `weak_below` and greater than that of every
+/// AccurateRip checksum a track disagrees with: a lone AccurateRip
+/// submission with read errors of its own shouldn't outweigh several CTDB
+/// submissions that agree with the rip. The mismatched tracks keep their
+/// status, as AccurateRip's side of the story. Not for sample slips, which
+/// CTDB matches can't settle. Returns whether the verdict changed.
+pub fn ctdb_outvotes(album: &mut AlbumResult, ctdb: (u32, i64), weak_below: u32) -> bool {
+    let (confidence, offset) = ctdb;
+    let mismatched = || {
+        album
+            .tracks
+            .iter()
+            .filter(|t| t.status == TrackStatus::Mismatch)
+    };
+    let disputed = mismatched().map(|t| t.disputed).max().flatten();
+    let Some(disputed) = disputed.filter(|_| mismatched().all(|t| t.disputed.is_some())) else {
+        return false;
+    };
+    if album.verdict != Verdict::RipErrors
+        || album.slip.is_some()
+        || album.realign.is_some()
+        || album.diagnosis.is_some()
+        || confidence < weak_below
+        || confidence <= disputed
+    {
+        return false;
+    }
+    let tracks: Vec<u32> = mismatched().map(|t| t.number).collect();
+    let tracks = tracks
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ar = album
+        .reason
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    album.verdict = Verdict::Accurate;
+    album.reason = format!(
+        "{CTDB_MATCH}{confidence}, offset {offset:+}); {CTDB_OUTVOTES} {ar} \
+         (track{} {tracks}, confidence {disputed})",
+        if tracks.contains(',') { "s" } else { "" },
+    );
+    album.recheck = false;
+    true
+}
+
+/// Undoes [`ctdb_outvotes`], giving AccurateRip's verdict back.
+pub fn undo_ctdb_outvote(album: &mut AlbumResult, min_confidence: u32) {
+    if album.verdict != Verdict::Accurate || !album.reason.contains(CTDB_OUTVOTES) {
+        return;
+    }
+    let data_first = album
+        .data_track
+        .as_deref()
+        .is_some_and(|d| d.starts_with("Mixed-mode"));
+    (album.verdict, album.reason) = ar_verdict(
+        &album.tracks,
+        album.data_track.as_deref(),
+        data_first,
+        min_confidence,
+    );
+}
+
 /// Whether a [`verify`] result may change on a later run of unchanged files:
 /// albums missing from the database (or below the confidence threshold) may
 /// be added, lookups may fail transiently and corruption may be a read error.
@@ -863,6 +943,15 @@ pub fn cached_valid(albums: &[AlbumResult], opts: &Options) -> bool {
             offsets.next().is_none_or(|o| offsets.all(|p| p == o))
         })
         && !stale_ctdb_match(albums)
+        // Exact CTDB matches of albums with ripping errors, from before
+        // they could outvote AccurateRip.
+        && albums.iter().all(|a| {
+            !(a.verdict == Verdict::RipErrors
+                && a.repair_outcome == Some(Outcome::Verified)
+                && a.tracks
+                    .iter()
+                    .any(|t| t.status == TrackStatus::Mismatch && t.disputed.is_none()))
+        })
         // Weak CTDB matches accepted without asking AccurateRip.
         && albums.iter().all(|a| !unchecked_weak_ctdb(a, opts))
         // A check without CTDB skipped layout lookups and the repair check.
@@ -1948,10 +2037,13 @@ pub fn tag_confidence(tag: &str) -> Option<u32> {
 pub struct Match {
     pub confidence: u32,
     pub db_crc: Option<u32>,
+    /// Total confidence of the checksums that don't match.
+    pub disputed: u32,
 }
 
 fn find_match(k: usize, crc: &TrackCrc, pressings: Option<&[Pressing]>) -> Match {
     let mut confidence = 0;
+    let mut disputed = 0;
     let mut matched = None;
     let mut top: Option<Entry> = None;
     for e in pressings
@@ -1965,12 +2057,16 @@ fn find_match(k: usize, crc: &TrackCrc, pressings: Option<&[Pressing]>) -> Match
         if e.crc == crc.v1 || e.crc == crc.v2 {
             confidence += e.confidence as u32;
             matched = Some(e.crc);
-        } else if top.is_none_or(|t| e.confidence > t.confidence) {
-            top = Some(e);
+        } else {
+            disputed += e.confidence as u32;
+            if top.is_none_or(|t| e.confidence > t.confidence) {
+                top = Some(e);
+            }
         }
     }
     Match {
         confidence,
+        disputed,
         db_crc: matched.or(top.map(|e| e.crc)),
     }
 }
@@ -2036,6 +2132,7 @@ mod tests {
             offset,
             status,
             note: None,
+            disputed: None,
         }
     }
 
@@ -2126,6 +2223,116 @@ mod tests {
         );
     }
 
+    /// Yung Lean's Unknown Death 2002: AccurateRip's one submission
+    /// (confidence 1) disagrees on tracks 2 and 5 and lacks tracks 6-12;
+    /// CTDB matches the whole rip with confidence 4.
+    fn lone_bad_submission() -> AlbumResult {
+        let job = AlbumJob {
+            dir: PathBuf::new(),
+            title: String::new(),
+            tracks: Vec::new(),
+            hidden: None,
+        };
+        let mut a = blank_result(&job);
+        a.tracks = (1..=12)
+            .map(|n| {
+                let status = match n {
+                    2 | 5 => TrackStatus::Mismatch,
+                    6.. => TrackStatus::NotInDb,
+                    _ => TrackStatus::Accurate,
+                };
+                let mut t = track(n, 0, status);
+                t.v1 = Some(n);
+                t.v2 = Some(n);
+                t.disputed = (status == TrackStatus::Mismatch).then_some(1);
+                t.confidence = (status == TrackStatus::Accurate) as u32;
+                t
+            })
+            .collect();
+        (a.verdict, a.reason) = ar_verdict(&a.tracks, None, false, 1);
+        a.repair_outcome = Some(Outcome::Verified);
+        a
+    }
+
+    #[test]
+    fn confident_ctdb_match_outvotes_weak_accuraterip() {
+        let mut a = lone_bad_submission();
+        assert_eq!(a.verdict, Verdict::RipErrors);
+        let before = a.reason.clone();
+        assert!(ctdb_outvotes(&mut a, (4, 0), 2));
+        assert_eq!(a.verdict, Verdict::Accurate);
+        assert_eq!(
+            a.reason,
+            "Accurate (matches CTDB, confidence 4, offset +0); AccurateRip outvoted: \
+             2 of 12 tracks do not match (tracks 2, 5, confidence 1)"
+        );
+        // AccurateRip's side stays on the tracks.
+        assert_eq!(a.tracks[1].status, TrackStatus::Mismatch);
+        undo_ctdb_outvote(&mut a, 1);
+        assert_eq!(a.verdict, Verdict::RipErrors);
+        assert_eq!(a.reason, before);
+    }
+
+    #[test]
+    fn ctdb_match_needs_more_confidence_than_accuraterip() {
+        // As confident as AccurateRip's dissent: a tie isn't a win.
+        let mut a = lone_bad_submission();
+        a.tracks[4].disputed = Some(4);
+        assert!(!ctdb_outvotes(&mut a, (4, 0), 2));
+        assert_eq!(a.verdict, Verdict::RipErrors);
+        // Too weak to trust, whatever AccurateRip says.
+        let mut a = lone_bad_submission();
+        assert!(!ctdb_outvotes(&mut a, (1, 0), 2));
+        // Not without knowing AccurateRip's confidence (older cache entries).
+        let mut a = lone_bad_submission();
+        a.tracks[1].disputed = None;
+        assert!(!ctdb_outvotes(&mut a, (4, 0), 2));
+        // Nor for a sample slip.
+        let mut a = lone_bad_submission();
+        a.diagnosis = Some("Sample slip".into());
+        assert!(!ctdb_outvotes(&mut a, (4, 0), 2));
+        // Older cache entries are checked again to weigh them.
+        let opts = Options {
+            min_confidence: 1,
+            use_tags: true,
+            offset_range: 2939,
+            max_candidates: 4,
+            use_ctdb: true,
+            ctdb_first: false,
+            ctdb_only: false,
+        };
+        let mut a = lone_bad_submission();
+        assert!(cached_valid(std::slice::from_ref(&a), &opts));
+        a.tracks[1].disputed = None;
+        assert!(!cached_valid(&[a], &opts));
+    }
+
+    #[test]
+    fn find_match_totals_dissent() {
+        let entry = |confidence, crc| crate::db::Entry {
+            confidence,
+            crc,
+            crc450: 0,
+        };
+        let pressings = [
+            Pressing {
+                entries: vec![entry(3, 7)],
+            },
+            Pressing {
+                entries: vec![entry(2, 8)],
+            },
+            Pressing {
+                entries: vec![entry(0, 0)],
+            },
+        ];
+        let crc = TrackCrc { v1: 9, v2: 9 };
+        let m = find_match(0, &crc, Some(&pressings));
+        assert_eq!((m.confidence, m.disputed, m.db_crc), (0, 5, Some(7)));
+        let crc = TrackCrc { v1: 8, v2: 1 };
+        let m = find_match(0, &crc, Some(&pressings));
+        assert_eq!((m.confidence, m.disputed), (2, 3));
+    }
+
     fn track(number: u32, offset: i64, status: TrackStatus) -> TrackResult {
         TrackResult {
             number,
@@ -2137,6 +2344,7 @@ mod tests {
             offset,
             status,
             note: None,
+            disputed: None,
         }
     }
 
