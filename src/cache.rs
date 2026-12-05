@@ -4,7 +4,7 @@
 //!
 //! A folder's results are reused when its audio files are unchanged (same
 //! names, sizes and modification times). Only final results are stored; see
-//! [`AlbumResult::recheck`]. CTDB-first (default) and `--ar-first` runs
+//! [`AlbumResult::recheck`]. CTDB-first (`--ctdb-first`) and AccurateRip-first (default) runs
 //! keep separate entries, so switching modes doesn't throw away the other
 //! mode's results. Runs sharing a cache file merge their changes on save.
 

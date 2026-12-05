@@ -168,7 +168,7 @@ pub struct AlbumResult {
     /// The sample slip the diagnosis describes, if it can be realigned.
     #[serde(default)]
     pub slip: Option<Slip>,
-    /// Checked CTDB first (the default; not `--ar-first`).
+    /// Checked CTDB first (`--ctdb-first`).
     #[serde(default)]
     pub ctdb_first: bool,
     /// Checked against CTDB alone (`--ctdb-only`).

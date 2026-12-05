@@ -68,11 +68,14 @@ struct Cli {
     /// CDs that AccurateRip doesn't know by their audio tracks alone.
     #[arg(long)]
     no_ctdb: bool,
-    /// Use AccurateRip as the primary source: CTDB decides only albums
-    /// AccurateRip doesn't know. By default CTDB comes first: albums
-    /// matching CTDB's parity data are accurate, and only those that don't
-    /// are checked against AccurateRip.
+    /// Use CTDB as the primary source: albums matching CTDB's parity data
+    /// are accurate, and only those that don't are checked against
+    /// AccurateRip. By default AccurateRip comes first: CTDB decides only
+    /// albums AccurateRip doesn't know.
     #[arg(long, conflicts_with = "ctdb_only")]
+    ctdb_first: bool,
+    /// AccurateRip first (the default; kept for compatibility).
+    #[arg(long, hide = true, conflicts_with_all = ["ctdb_only", "ctdb_first"])]
     ar_first: bool,
     /// Check against the CUETools database (CTDB) alone, never asking
     /// AccurateRip. CTDB judges whole discs: albums it doesn't know are Not
@@ -103,7 +106,7 @@ fn main() -> Result<std::process::ExitCode> {
     }
     // Before the scan, not after it.
     report::summary_path(&cli.report)?;
-    let ctdb_first = !cli.no_ctdb && !cli.ar_first;
+    let ctdb_first = !cli.no_ctdb && cli.ctdb_first;
     let opts = Options {
         min_confidence: cli.min_confidence,
         use_tags: !cli.no_tag,
@@ -141,7 +144,7 @@ fn main() -> Result<std::process::ExitCode> {
         out: cli.repair.clone().or_else(repair::default_out),
         weak_below: repair_opts.weak_below,
     });
-    // Work out both modes' results (CTDB first and --ar-first) so a later run in
+    // Work out both modes' results (CTDB first and AccurateRip first) so a later run in
     // either mode comes from the cache; without CTDB there's only one.
     // --ctdb-only answers a question of its own.
     let both = !cli.no_ctdb && !cli.ctdb_only;
