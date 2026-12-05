@@ -1439,10 +1439,18 @@ fn ar_verdict(
     } else {
         let low = count(TrackStatus::LowConfidence);
         let missing = count(TrackStatus::NotInDb);
-        (
-            Verdict::CannotCheck,
-            format!("{low} tracks below confidence {min_confidence}, {missing} not in database"),
-        )
+        let mut parts = Vec::new();
+        if low > 0 {
+            parts.push(format!("{low} of {n} tracks below confidence {min_confidence}"));
+        }
+        if missing > 0 {
+            parts.push(format!("{missing} of {n} tracks not in AccurateRip"));
+        }
+        let unchecked = n - count(TrackStatus::Accurate) - low - missing;
+        if unchecked > 0 || parts.is_empty() {
+            parts.push(format!("{unchecked} of {n} tracks not checked"));
+        }
+        (Verdict::CannotCheck, parts.join(", "))
     }
 }
 
@@ -2080,7 +2088,7 @@ mod tests {
             v(&[ok(), ar_track(LowConfidence, 1, 0)]),
             (
                 Verdict::CannotCheck,
-                "1 tracks below confidence 2, 0 not in database".into()
+                "1 of 2 tracks below confidence 2".into()
             )
         );
         assert_eq!(
@@ -2093,7 +2101,13 @@ mod tests {
             ar_verdict(&mixed, Some("Mixed-mode CD"), true, 2).0,
             Verdict::Accurate
         );
-        assert_eq!(v(&mixed).0, Verdict::CannotCheck);
+        assert_eq!(
+            v(&mixed),
+            (
+                Verdict::CannotCheck,
+                "1 of 2 tracks not in AccurateRip".into()
+            )
+        );
         // Nor can silence.
         let silent = || ar_track(NotInDb, 0, 0);
         assert_eq!(

@@ -341,16 +341,17 @@ fn check_album(
     }
 }
 
-/// The --ar-first result for an album AccurateRip doesn't know (or couldn't
-/// be asked about): CTDB's, from the CTDB-first check (`inverted`), as
-/// CTDB-first mode falls back to AccurateRip. The two modes differ only in
-/// which database decides an album both know.
+/// The --ar-first result for an album AccurateRip can't decide: one it
+/// doesn't know, couldn't be asked about, or knows only some tracks of (or
+/// below `--min-confidence`). That's CTDB's, from the CTDB-first check
+/// (`inverted`), as CTDB-first mode falls back to AccurateRip. The two modes
+/// differ only in which database decides an album both know.
 fn ar_fallback(normal: verify::AlbumResult, inverted: &verify::AlbumResult) -> verify::AlbumResult {
     use verify::Verdict;
-    let unknown = normal.verdict == Verdict::NotFound
-        || (normal.verdict == Verdict::CannotCheck
-            && normal.reason.starts_with(verify::AR_LOOKUP_FAILED));
-    if !unknown {
+    let lookup_failed = normal.verdict == Verdict::CannotCheck
+        && normal.reason.starts_with(verify::AR_LOOKUP_FAILED);
+    let undecided = matches!(normal.verdict, Verdict::NotFound | Verdict::CannotCheck);
+    if !undecided {
         return normal;
     }
     if matches!(inverted.verdict, Verdict::NotFound | Verdict::CannotCheck) {
@@ -379,9 +380,9 @@ fn ar_fallback(normal: verify::AlbumResult, inverted: &verify::AlbumResult) -> v
             .unwrap_or_default();
         album.reason = format!("{}; {ar}", album.reason);
     }
-    // A failed lookup is worth retrying; an album AccurateRip doesn't know
+    // A failed lookup is worth retrying; an album AccurateRip can't decide
     // gets its verdict from CTDB, which settles it like CTDB-first mode does.
-    album.recheck |= normal.verdict == Verdict::CannotCheck;
+    album.recheck |= lookup_failed;
     album
 }
 
