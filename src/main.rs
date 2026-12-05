@@ -350,7 +350,20 @@ fn ar_fallback(normal: verify::AlbumResult, inverted: &verify::AlbumResult) -> v
     let unknown = normal.verdict == Verdict::NotFound
         || (normal.verdict == Verdict::CannotCheck
             && normal.reason.starts_with(verify::AR_LOOKUP_FAILED));
-    if !unknown || matches!(inverted.verdict, Verdict::NotFound | Verdict::CannotCheck) {
+    if !unknown {
+        return normal;
+    }
+    if matches!(inverted.verdict, Verdict::NotFound | Verdict::CannotCheck) {
+        // Neither database decides it: say what CTDB found too ("not in
+        // CTDB", or a failed lookup), which the CTDB-first check adds to
+        // this same AccurateRip result.
+        let mut normal = normal;
+        if let Some(ctdb) = inverted.reason.strip_prefix(normal.reason.as_str())
+            && !ctdb.is_empty()
+        {
+            normal.reason.push_str(ctdb);
+            normal.recheck |= inverted.recheck;
+        }
         return normal;
     }
     let mut album = inverted.clone();
