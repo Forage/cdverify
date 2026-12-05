@@ -31,6 +31,10 @@ codegen-units = 1
 [target."cfg(windows)".dependencies]
 clipboard-win = "5.4.1"
 
+# The .exe's icon and version info. Windows releases are built on Windows.
+[target."cfg(windows)".build-dependencies]
+embed-resource = "3.0.12"
+
 [lints.clippy]
 # Tests may unwrap (see clippy.toml); elsewhere, handle the case or use
 # #[expect(clippy::unwrap_used, reason = "...")] to say why it can't happen.

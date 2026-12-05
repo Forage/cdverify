@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="disc" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#eef2f7"/>
+      <stop offset="0.35" stop-color="#b9c4d3"/>
+      <stop offset="0.55" stop-color="#e3d7f0"/>
+      <stop offset="0.75" stop-color="#a9d6e5"/>
+      <stop offset="1" stop-color="#8e9aab"/>
+    </linearGradient>
+  </defs>
+  <!-- Disc -->
+  <circle cx="118" cy="118" r="108" fill="url(#disc)" stroke="#4a5568" stroke-width="6"/>
+  <circle cx="118" cy="118" r="80" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="3"/>
+  <circle cx="118" cy="118" r="34" fill="#d5dbe4" stroke="#4a5568" stroke-width="5"/>
+  <circle cx="118" cy="118" r="13" fill="#ffffff" stroke="#4a5568" stroke-width="5"/>
+  <!-- Check badge -->
+  <circle cx="190" cy="190" r="60" fill="#2f9e44" stroke="#ffffff" stroke-width="8"/>
+  <path d="M160 191 L182 213 L222 168" fill="none" stroke="#ffffff" stroke-width="18"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
