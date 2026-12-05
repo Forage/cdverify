@@ -142,6 +142,10 @@ pub struct AlbumResult {
     /// Set when the disc was identified as an Enhanced CD via CTDB.
     #[serde(default)]
     pub data_track: Option<String>,
+    /// Hidden track one audio in a file of its own: not checked (neither
+    /// database covers it), its length is the pregap before track 1.
+    #[serde(default)]
+    pub hidden_track: Option<PathBuf>,
     /// For albums with ripping errors: whether CTDB knows the disc and has
     /// repair data for it.
     #[serde(default)]
@@ -229,6 +233,7 @@ pub fn internal_error(
         dir: dir.to_path_buf(),
         title,
         tracks: Vec::new(),
+        hidden: None,
     };
     let mut result = blank_result(&job);
     result.reason = format!("Internal error: {what}");
@@ -279,6 +284,7 @@ fn blank_result(job: &AlbumJob) -> AlbumResult {
         mb_disc_id: None,
         mb_tag_mismatch: None,
         data_track: None,
+        hidden_track: job.hidden.as_ref().map(|h| h.path.clone()),
         ctdb_repair: None,
         ctdb_known: false,
         repair_outcome: None,
@@ -336,7 +342,8 @@ fn track_sectors(job: &AlbumJob) -> Vec<u32> {
         .collect()
 }
 
-/// The layout a CD image's CUE sheet gives: a pregap before track 1.
+/// The layout a CD image's CUE sheet or a hidden track's file gives: a
+/// pregap before track 1.
 fn image_layout(job: &AlbumJob) -> Option<TocLayout> {
     let start = job.pregap();
     (start > 0).then_some(TocLayout::Pregap { start })
@@ -366,6 +373,7 @@ fn set_mb_id_for_layout(
             let id = disc::musicbrainz_id_leading_data(sectors, audio_start, leadout);
             set_mb_disc_id(job, result, id);
         }
+        TocLayout::DataLast { pregap, .. } if pregap > 0 => set_mb_id(job, result, sectors, pregap),
         TocLayout::DataLast { .. } => {}
     }
 }
@@ -389,12 +397,25 @@ pub fn verify_with(
     job: &AlbumJob,
     db: &Db,
     opts: &Options,
+    ctdb: Option<&mut CtdbPrep>,
+    progress: Progress<'_>,
+) -> AlbumResult {
+    let mut result = verify_with_inner(job, db, opts, ctdb, progress);
+    incomplete_unless_found(job, &mut result);
+    result
+}
+
+fn verify_with_inner(
+    job: &AlbumJob,
+    db: &Db,
+    opts: &Options,
     mut ctdb: Option<&mut CtdbPrep>,
     progress: Progress<'_>,
 ) -> AlbumResult {
     let mut result = blank_result(job);
     if let Err(reason) = check_eligible(job) {
         result.reason = reason;
+        result.recheck = true;
         return result;
     }
     let (sectors, id) = identify(job, &mut result);
@@ -495,10 +516,14 @@ pub fn verify_with(
 
     let crc0 = acc0.finish();
     let n = crc0.len();
-    let matched_at_zero = |p: &[Pressing]| {
+    // Matched well enough: a match below --min-confidence can be a few rips
+    // made without the disc's data track or pregap, while its real layout
+    // has many more.
+    let min = opts.min_confidence.max(1);
+    let well_matched_at_zero = |p: &[Pressing]| {
         crc0.iter()
             .enumerate()
-            .all(|(k, c)| find_match(k, c, Some(p)).confidence > 0)
+            .all(|(k, c)| find_match(k, c, Some(p)).confidence >= min)
     };
 
     // Candidate IDs. AccurateRip's ID depends on the real TOC, which the
@@ -512,7 +537,7 @@ pub fn verify_with(
     }
     if opts.use_ctdb
         && image_layout(job).is_none()
-        && !sets.first().is_some_and(|(_, p)| matched_at_zero(p))
+        && !sets.first().is_some_and(|(_, p)| well_matched_at_zero(p))
     {
         sets.extend(
             find_layouts(db, &sectors)
@@ -525,7 +550,7 @@ pub fn verify_with(
     // checksums point to. Pass 1 usually covered them; the rest take one
     // more decode.
     let mut offsets: Vec<i64> = Vec::new();
-    for (_, p) in sets.iter().filter(|(_, p)| !matched_at_zero(p)) {
+    for (_, p) in sets.iter().filter(|(_, p)| !well_matched_at_zero(p)) {
         for o in candidate_offsets(p, &windows, windows.tracks(), opts.max_candidates) {
             if !offsets.contains(&o) {
                 offsets.push(o);
@@ -572,16 +597,13 @@ pub fn verify_with(
             .collect()
     };
 
-    // Keep the ID with the most matching tracks, then the most confidence;
-    // ties go to the audio-only ID.
+    // Keep the ID with the most tracks matching well enough (see
+    // `layout_score`); ties go to the audio-only ID.
     let mut chosen = None;
     let mut chosen_score = None;
     for (layout, p) in sets {
         let eval = evaluate(Some(&p));
-        let score = (
-            eval.iter().filter(|b| b.2.confidence > 0).count(),
-            eval.iter().map(|b| b.2.confidence).sum::<u32>(),
-        );
+        let score = layout_score(eval.iter().map(|b| b.2.confidence), min);
         if chosen_score.is_none_or(|s| score > s) {
             chosen_score = Some(score);
             chosen = Some((layout, p, eval));
@@ -628,7 +650,7 @@ pub fn verify_with(
         set(&mut result.tracks[k], k, b);
     }
     // Each track at its own best offset, which is what shows a sample slip.
-    let per_track = result.tracks.clone();
+    let mut per_track = result.tracks.clone();
     // A rip in one piece lines up with AccurateRip at one offset, so every
     // track is judged at the offset most of them match at: a track that
     // matches only somewhere else has gained or lost samples.
@@ -637,6 +659,20 @@ pub fn verify_with(
         for k in 0..n {
             let m = find_match(k, &c[k], Some(p));
             set(&mut result.tracks[k], k, (*o, c[k], m));
+        }
+        // Not a track ripped as silence where a pressing has audio: that's
+        // a mismatch (a read failure may leave zeros).
+        let silence = |k: usize| c[k].v1 == 0 && c[k].v2 == 0;
+        for k in other_pressings_only(p, c)
+            .into_iter()
+            .filter(|&k| !silence(k))
+        {
+            for t in [&mut result.tracks[k], &mut per_track[k]] {
+                if t.status == TrackStatus::Mismatch {
+                    t.status = TrackStatus::NotInDb;
+                    t.db_crc = None;
+                }
+            }
         }
     }
 
@@ -677,57 +713,20 @@ pub fn verify_with(
         })
         .collect();
 
-    let count = |s: TrackStatus| result.tracks.iter().filter(|t| t.status == s).count();
-    let n = result.tracks.len();
-    // The last track of a data-first disc can't be verified, which is expected.
-    let unverifiable = (data_first
-        && result
-            .tracks
-            .last()
-            .is_some_and(|t| t.status == TrackStatus::NotInDb)) as usize;
-    (result.verdict, result.reason) = if count(TrackStatus::Corrupted) > 0 {
-        (
-            Verdict::Corrupted,
-            format!("{} of {n} tracks corrupted", count(TrackStatus::Corrupted)),
-        )
-    } else if let (None, Err(e)) = (&pressings, &lookup) {
-        (Verdict::CannotCheck, format!("{AR_LOOKUP_FAILED}: {e}"))
-    } else if pressings.as_ref().is_none_or(|p| p.is_empty()) {
-        (Verdict::NotFound, "Not in AccurateRip database".into())
-    } else if count(TrackStatus::Mismatch) > 0 {
-        (
-            Verdict::RipErrors,
-            format!(
-                "{} of {n} tracks do not match",
-                count(TrackStatus::Mismatch)
-            ),
-        )
-    } else if count(TrackStatus::Accurate) + unverifiable == n {
-        let mut notes = Vec::new();
-        if let Some(o) = result.tracks.iter().map(|t| t.offset).find(|&o| o != 0) {
-            notes.push(format!("pressing offset {o:+}"));
+    (result.verdict, result.reason) = match ar_verdict(
+        &result.tracks,
+        result.data_track.as_deref(),
+        data_first,
+        opts.min_confidence,
+    ) {
+        corrupted @ (Verdict::Corrupted, _) => corrupted,
+        _ if let (None, Err(e)) = (&pressings, &lookup) => {
+            (Verdict::CannotCheck, format!("{AR_LOOKUP_FAILED}: {e}"))
         }
-        match (&result.data_track, data_first) {
-            (Some(_), true) => notes.push("mixed-mode CD; last track not in AccurateRip".into()),
-            (Some(n), false) if n.starts_with("Enhanced") => notes.push("Enhanced CD".into()),
-            (Some(_), false) => notes.push("track 1 pregap".into()),
-            (None, _) => {}
+        _ if pressings.as_ref().is_none_or(|p| p.is_empty()) => {
+            (Verdict::NotFound, "Not in AccurateRip database".into())
         }
-        let reason = match notes.is_empty() {
-            true => "Accurate".to_string(),
-            false => format!("Accurate ({})", notes.join("; ")),
-        };
-        (Verdict::Accurate, reason)
-    } else {
-        let low = count(TrackStatus::LowConfidence);
-        let missing = count(TrackStatus::NotInDb);
-        (
-            Verdict::CannotCheck,
-            format!(
-                "{low} tracks below confidence {}, {missing} not in database",
-                opts.min_confidence
-            ),
-        )
+        verdict => verdict,
     };
     if matches!(result.verdict, Verdict::RipErrors | Verdict::Accurate)
         && let Some((diagnosis, slip)) = sample_slip(&per_track, &matching)
@@ -838,6 +837,11 @@ pub fn cached_valid(albums: &[AlbumResult], opts: &Options) -> bool {
         // Probing again is cheap, and newer versions may open more files
         // or read more of their parameters.
         && albums.iter().all(|a| !probe_incomplete(&a.reason))
+        // Nor are albums that can't be checked at all final: rejecting one
+        // takes no decoding, and newer versions accept more (a hidden
+        // track's file, a data track in the track total). Versions before
+        // this one cached them.
+        && albums.iter().all(|a| a.verdict != Verdict::CannotCheck)
         // Sample slips found before they could be repaired get another look.
         && albums.iter().all(|a| {
             !a.diagnosis
@@ -934,11 +938,26 @@ pub fn verify_ctdb_first(
     prep: Option<CtdbPrep>,
     progress: Progress<'_>,
 ) -> (AlbumResult, Option<(Outcome, String)>) {
+    let (mut result, checked) = verify_ctdb_first_inner(job, db, opts, dest, ar, prep, progress);
+    incomplete_unless_found(job, &mut result);
+    (result, checked)
+}
+
+fn verify_ctdb_first_inner(
+    job: &AlbumJob,
+    db: &Db,
+    opts: &Options,
+    dest: Option<&Path>,
+    ar: Option<&AlbumResult>,
+    prep: Option<CtdbPrep>,
+    progress: Progress<'_>,
+) -> (AlbumResult, Option<(Outcome, String)>) {
     let mut result = blank_result(job);
     result.ctdb_first = true;
     result.ctdb_only = opts.ctdb_only;
     if let Err(reason) = check_eligible(job) {
         result.reason = reason;
+        result.recheck = true;
         return (result, None);
     }
     let (sectors, _) = identify(job, &mut result);
@@ -971,12 +990,29 @@ pub fn verify_ctdb_first(
             return (ar, None);
         }
     };
-    let toc = ctdb_toc(&sectors, layout);
+    let mut layout = layout;
+    let mut toc = ctdb_toc(&sectors, layout);
     let mut analysis = match (prep.pass, prep.notes) {
         (Some(Ok(pass)), Some(notes)) => pass.finish(&notes, db),
         (Some(Err(e)), _) => Err(e),
-        _ => repair::analyze(job, &toc, db, &mut |f| progress(Stage::Check, f)),
+        _ => repair::analyze(
+            job,
+            &toc,
+            db,
+            Some(other_layouts(job, &toc, weak_ctdb_below(opts))),
+            &mut |f| progress(Stage::Check, f),
+        ),
     };
+    // The check compares the entries of every layout CTDB knows the disc
+    // in: the entry that settles it tells the disc's layout (unless a weak
+    // match is distrusted below, which takes the repair's).
+    if let Some(chosen) = analysis.as_ref().ok().and_then(|a| a.toc())
+        && chosen != toc
+    {
+        let offsets = disc::audio_offsets(&sectors);
+        layout = db::layout_from_toc(chosen, &offsets, sectors.iter().sum());
+        toc = chosen.to_string();
+    }
     // A track whose FLAC MD5 doesn't match is Corrupted, as in --ar-first mode,
     // even if its audio matches CTDB: AccurateRip's check reports it.
     let Some((confidence, offset)) = analysis
@@ -1070,6 +1106,10 @@ pub fn verify_ctdb_first(
             let (mut outcome, mut msg) = match analysis.as_mut() {
                 Ok(a) if ar.verdict == Verdict::RipErrors => {
                     a.distrust_below(weak_ctdb_below(opts));
+                    // The repair may now go to another layout's entry.
+                    if let Some(t) = a.toc() {
+                        ar.ctdb_toc = Some(t.to_string());
+                    }
                     repair::finish(job, a, dest, &[])
                 }
                 _ => (Outcome::Verified, String::new()),
@@ -1139,8 +1179,9 @@ pub fn verify_ctdb_first(
         return (ar, Some((outcome, msg)));
     }
 
-    // An image's layout comes from its CUE sheet: `identify` covered it.
-    if let Some(layout) = layout.filter(|_| image_layout(job).is_none()) {
+    // An image's layout comes from its CUE sheet (or a hidden track's file):
+    // `identify` covered it, unless CTDB knows more (a data track as well).
+    if let Some(layout) = layout.filter(|l| image_layout(job) != Some(*l)) {
         let (id, note) = layout_id(&sectors, layout);
         result.disc_id = Some(id.file_name());
         result.url = Some(id.url());
@@ -1151,6 +1192,7 @@ pub fn verify_ctdb_first(
         t.status = TrackStatus::AccurateCtdb;
     }
     result.verdict = Verdict::Accurate;
+    let offset = repair::CtdbMatch::new(confidence, offset).offset;
     result.reason = format!("{CTDB_MATCH}{confidence}, offset {offset:+}){corroboration}");
     result.ctdb_known = true;
     result.ctdb_toc = Some(toc);
@@ -1207,12 +1249,13 @@ pub struct CtdbPrep {
 impl CtdbPrep {
     /// Looks the album up in CTDB, ready to be fed a decode if CTDB knows
     /// the disc. `None` for an album that can't be checked.
-    pub fn new(job: &AlbumJob, db: &Db) -> Option<CtdbPrep> {
+    pub fn new(job: &AlbumJob, db: &Db, opts: &Options) -> Option<CtdbPrep> {
         check_eligible(job).ok()?;
         let mut prep = CtdbPrep::lookup(job, db);
         if let Ok(Some(disc)) = &prep.layout {
             let toc = ctdb_toc(&track_sectors(job), disc.layout());
-            prep.pass = Some(repair::Pass::new(job, &toc, db));
+            let others = other_layouts(job, &toc, weak_ctdb_below(opts));
+            prep.pass = Some(repair::Pass::new(job, &toc, db).map(|p| p.with_others(Some(others))));
         }
         Some(prep)
     }
@@ -1252,6 +1295,19 @@ impl CtdbDisc {
     }
 }
 
+/// The layouts CTDB may know `job` in besides `toc`, for its CTDB check to
+/// compare their entries too; exact matches below `trust` don't settle it.
+pub fn other_layouts(job: &AlbumJob, toc: &str, trust: u32) -> db::OtherLayouts {
+    let sectors = track_sectors(job);
+    db::OtherLayouts {
+        offsets: disc::audio_offsets(&sectors),
+        audio_end: sectors.iter().sum(),
+        known: image_layout(job),
+        toc: toc.to_string(),
+        trust,
+    }
+}
+
 /// How CTDB knows this disc, or `Ok(None)` if it doesn't. `known` is the
 /// layout from an image's CUE sheet, which is the only one tried.
 fn ctdb_layout(
@@ -1265,13 +1321,129 @@ fn ctdb_layout(
         return Ok(db::ctdb_repair_info(db, &toc)?.map(|_| CtdbDisc::Layout(layout)));
     }
     let plain = db::ctdb_toc(offsets, audio_end, None);
-    if db::ctdb_repair_info(db, &plain)?.is_some() {
-        return Ok(Some(CtdbDisc::AudioOnly));
+    let plain_confidence = db::ctdb_repair_info(db, &plain)?.map(|(c, _)| c);
+    // CTDB can know a disc both ways: an Enhanced CD ripped with and without
+    // its data track. The way most submissions know it wins.
+    // Once CTDB knows the audio-only TOC, a failed lookup of the other
+    // layouts only means there's nothing to compare it with.
+    let known_plain = plain_confidence.is_some();
+    let layouts = match db::ctdb_layouts(db, offsets, audio_end) {
+        Ok(layouts) => layouts,
+        Err(_) if known_plain => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let Some(layout) = layouts.into_iter().next() else {
+        return Ok(plain_confidence.map(|_| CtdbDisc::AudioOnly));
+    };
+    let toc = db::ctdb_toc(offsets, audio_end, Some(layout));
+    let confidence = match db::ctdb_repair_info(db, &toc) {
+        Ok(info) => info.map(|(c, _)| c),
+        Err(_) if known_plain => None,
+        Err(e) => return Err(e),
+    };
+    Ok(match (plain_confidence, confidence) {
+        (Some(p), Some(c)) if c > p => Some(CtdbDisc::Layout(layout)),
+        (Some(_), _) => Some(CtdbDisc::AudioOnly),
+        (None, _) => Some(CtdbDisc::Layout(layout)),
+    })
+}
+
+/// The tracks (indices) only pressings other than the rip's own have a
+/// checksum for: with `crcs` the rip's checksums at the album's offset, the
+/// rip's own pressings match more than half of the tracks AccurateRip has a
+/// checksum for, and have none for these (a near-silent track some rippers
+/// leave out). They're not in the database, rather than a mismatch against a
+/// different pressing's audio. None if no pressing is clearly the rip's own:
+/// a stray matching track doesn't make one.
+fn other_pressings_only(pressings: &[Pressing], crcs: &[TrackCrc]) -> Vec<usize> {
+    let has = |pr: &Pressing, k: usize| pr.entries.get(k).is_some_and(|e| e.crc != 0);
+    let matched = |pr: &Pressing| {
+        (0..crcs.len())
+            .filter(|&k| has(pr, k) && [crcs[k].v1, crcs[k].v2].contains(&pr.entries[k].crc))
+            .count()
+    };
+    let known = (0..crcs.len())
+        .filter(|&k| pressings.iter().any(|pr| has(pr, k)))
+        .count();
+    let own: Vec<&Pressing> = pressings
+        .iter()
+        .filter(|pr| matched(pr) * 2 > known)
+        .collect();
+    if own.is_empty() {
+        return Vec::new();
     }
-    Ok(db::ctdb_layouts(db, offsets, audio_end)?
-        .into_iter()
-        .next()
-        .map(CtdbDisc::Layout))
+    (0..crcs.len())
+        .filter(|&k| !own.iter().any(|pr| has(pr, k)))
+        .collect()
+}
+
+/// AccurateRip's verdict on an album from its tracks' statuses, once
+/// AccurateRip knows the album: corrupted, ripping errors, accurate, or
+/// can't check. `data_track` is the layout note (see [`LayoutMatch`]), and
+/// on a `data_first` disc the last track can't be in AccurateRip.
+fn ar_verdict(
+    tracks: &[TrackResult],
+    data_track: Option<&str>,
+    data_first: bool,
+    min_confidence: u32,
+) -> (Verdict, String) {
+    let count = |s: TrackStatus| tracks.iter().filter(|t| t.status == s).count();
+    let n = tracks.len();
+    // Digital silence can't be in AccurateRip: its checksums are 0, which
+    // AccurateRip never stores (CUETools calls these silent tracks and leaves
+    // them out). Such a track is only not in the database when no pressing
+    // has a checksum for it: see `other_pressings_only`.
+    let silent =
+        |t: &TrackResult| t.status == TrackStatus::NotInDb && t.v1 == Some(0) && t.v2 == Some(0);
+    let silent_tracks = tracks.iter().filter(|t| silent(t)).count();
+    // Nor can the last track of a data-first disc, which is expected.
+    let mixed_mode_last = data_first
+        && tracks
+            .last()
+            .is_some_and(|t| t.status == TrackStatus::NotInDb && !silent(t));
+    let unverifiable = silent_tracks + mixed_mode_last as usize;
+    if count(TrackStatus::Corrupted) > 0 {
+        (
+            Verdict::Corrupted,
+            format!("{} of {n} tracks corrupted", count(TrackStatus::Corrupted)),
+        )
+    } else if count(TrackStatus::Mismatch) > 0 {
+        (
+            Verdict::RipErrors,
+            format!(
+                "{} of {n} tracks do not match",
+                count(TrackStatus::Mismatch)
+            ),
+        )
+    } else if count(TrackStatus::Accurate) + unverifiable == n {
+        let mut notes = Vec::new();
+        if let Some(o) = tracks.iter().map(|t| t.offset).find(|&o| o != 0) {
+            notes.push(format!("pressing offset {o:+}"));
+        }
+        match silent_tracks {
+            0 => {}
+            1 => notes.push("1 silent track".into()),
+            k => notes.push(format!("{k} silent tracks")),
+        }
+        match (data_track, data_first) {
+            (Some(_), true) => notes.push("mixed-mode CD; last track not in AccurateRip".into()),
+            (Some(n), false) if n.starts_with("Enhanced") => notes.push("Enhanced CD".into()),
+            (Some(_), false) => notes.push("track 1 pregap".into()),
+            (None, _) => {}
+        }
+        let reason = match notes.is_empty() {
+            true => "Accurate".to_string(),
+            false => format!("Accurate ({})", notes.join("; ")),
+        };
+        (Verdict::Accurate, reason)
+    } else {
+        let low = count(TrackStatus::LowConfidence);
+        let missing = count(TrackStatus::NotInDb);
+        (
+            Verdict::CannotCheck,
+            format!("{low} tracks below confidence {min_confidence}, {missing} not in database"),
+        )
+    }
 }
 
 /// Looks up the data track of an Enhanced CD in CTDB and returns the first
@@ -1308,11 +1480,19 @@ fn find_layouts(db: &Db, sectors: &[u32]) -> Vec<(LayoutMatch, db::Pressings)> {
 /// describing the layout.
 fn layout_id(sectors: &[u32], layout: TocLayout) -> (DiscId, String) {
     match layout {
-        TocLayout::DataLast { start, leadout } => (
-            DiscId::with_data_track(sectors, start, leadout),
+        TocLayout::DataLast {
+            pregap,
+            start,
+            leadout,
+        } => (
+            DiscId::with_data_track(sectors, pregap, start, leadout),
             format!(
-                "Enhanced CD: data track at sector {start}, {} sectors long (from CTDB)",
-                leadout - start
+                "Enhanced CD: data track at sector {start}, {} sectors long{} (from CTDB)",
+                leadout - start,
+                match pregap {
+                    0 => String::new(),
+                    p => format!("; track 1 at sector {p}"),
+                }
             ),
         ),
         TocLayout::DataFirst {
@@ -1353,6 +1533,17 @@ fn shift_out_data_track(pressings: &[Pressing]) -> Vec<Pressing> {
                 .collect(),
         })
         .collect()
+}
+
+/// How well a disc ID's pressings match the rip, from each track's
+/// confidence: the tracks matching with at least `min`, then those matching
+/// at all, then the confidence in all. An ID only a few rips made without the
+/// disc's data track or pregap may match every track once; the real one may
+/// match all but a damaged track many times, and should win.
+fn layout_score(confidences: impl Iterator<Item = u32>, min: u32) -> (usize, usize, u32) {
+    confidences.fold((0, 0, 0), |(good, any, sum), c| {
+        (good + (c >= min) as usize, any + (c > 0) as usize, sum + c)
+    })
 }
 
 /// The checksums (of `crcs`, one per offset) that match `pressings` on the
@@ -1681,10 +1872,15 @@ fn check_eligible(job: &AlbumJob) -> Result<(), String> {
     {
         return Err("Incomplete album (track numbers not 1..n)".into());
     }
+    // One track more than there are is what taggers make of an Enhanced
+    // CD's data track: such an album is checked, and called incomplete
+    // after all only if neither database knows it (see
+    // [`incomplete_unless_found`]).
     if let Some(total) = job.tracks.iter().find_map(|t| t.total)
         && total != n
+        && total != n + 1
     {
-        return Err(format!("Incomplete album ({n} of {total} tracks)"));
+        return Err(incomplete(n, total));
     }
     if n > 99 {
         return Err("More than 99 tracks".into());
@@ -1695,11 +1891,30 @@ fn check_eligible(job: &AlbumJob) -> Result<(), String> {
         .iter()
         .filter_map(|t| t.frames)
         .chain(job.tracks.first().and_then(|t| t.image_start))
+        .chain(job.hidden.as_ref().and_then(|h| h.frames))
         .fold(0u64, |a, f| a.saturating_add(f / SECTOR_FRAMES));
     if sectors > MAX_CD_SECTORS {
         return Err("Longer than a CD can hold".into());
     }
     Ok(())
+}
+
+fn incomplete(n: u32, total: u32) -> String {
+    format!("Incomplete album ({n} of {total} tracks)")
+}
+
+/// An album whose track total is one more than its tracks, which neither
+/// database knows, is more likely missing its last track than an Enhanced
+/// CD: it's reported as incomplete, as before.
+fn incomplete_unless_found(job: &AlbumJob, result: &mut AlbumResult) {
+    let n = job.tracks.len() as u32;
+    if job.tracks.iter().find_map(|t| t.total) == Some(n + 1)
+        && result.verdict == Verdict::NotFound
+        && result.data_track.is_none()
+    {
+        result.verdict = Verdict::CannotCheck;
+        result.reason = incomplete(n, n + 1);
+    }
 }
 
 /// The most a CD's TOC can address: 100 minutes at 75 sectors a second.
@@ -1797,6 +2012,103 @@ fn candidate_offsets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A track for [`ar_verdict`]: its status, AccurateRip checksums and
+    /// offset.
+    fn ar_track(status: TrackStatus, crc: u32, offset: i64) -> TrackResult {
+        TrackResult {
+            number: 0,
+            path: PathBuf::new(),
+            v1: Some(crc),
+            v2: Some(crc),
+            db_crc: None,
+            confidence: 0,
+            offset,
+            status,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn tracks_only_other_pressings_know() {
+        let crc = |k: u32| TrackCrc { v1: k, v2: k };
+        let block = |crcs: &[u32]| Pressing {
+            entries: crcs
+                .iter()
+                .map(|&crc| Entry {
+                    confidence: 4,
+                    crc,
+                    crc450: 0,
+                })
+                .collect(),
+        };
+        // The rip (tracks 1..4) is pressing `own`, which has no checksum for
+        // track 4; only another pressing has one, which the rip doesn't match.
+        let rip = [crc(1), crc(2), crc(3), crc(9)];
+        let own = block(&[1, 2, 3, 0]);
+        let other = block(&[11, 12, 13, 14]);
+        assert_eq!(other_pressings_only(&[other.clone(), own], &rip), vec![3]);
+        // A rip matching another pressing on one stray track has no own
+        // pressing: its mismatches stay mismatches.
+        let stray = block(&[1, 0, 0, 0]);
+        assert!(other_pressings_only(&[other, stray], &rip).is_empty());
+    }
+
+    #[test]
+    fn layouts_are_scored_by_tracks_matching_well() {
+        // Without the data track, one rip matching all 16 tracks; with it,
+        // 31 rips matching all but a damaged track.
+        let audio_only = layout_score([1; 16].into_iter(), 2);
+        let real = layout_score([31; 15].into_iter().chain([0]), 2);
+        assert!(real > audio_only);
+        // Below the minimum on both, more tracks matching still counts.
+        assert!(layout_score([1, 1].into_iter(), 2) > layout_score([1, 0].into_iter(), 2));
+    }
+
+    #[test]
+    fn ar_verdicts() {
+        use TrackStatus::*;
+        let v = |t: &[TrackResult]| ar_verdict(t, None, false, 2);
+        let ok = || ar_track(Accurate, 1, 0);
+        assert_eq!(v(&[ok(), ok()]), (Verdict::Accurate, "Accurate".into()));
+        assert_eq!(v(&[ok(), ar_track(Mismatch, 1, 0)]).0, Verdict::RipErrors);
+        assert_eq!(
+            v(&[ar_track(Mismatch, 1, 0), ar_track(Corrupted, 1, 0)]).0,
+            Verdict::Corrupted
+        );
+        assert_eq!(
+            v(&[ok(), ar_track(LowConfidence, 1, 0)]),
+            (
+                Verdict::CannotCheck,
+                "1 tracks below confidence 2, 0 not in database".into()
+            )
+        );
+        assert_eq!(
+            v(&[ar_track(Accurate, 1, 18)]).1,
+            "Accurate (pressing offset +18)"
+        );
+        // A mixed-mode CD's last track can't be in AccurateRip.
+        let mixed = [ok(), ar_track(NotInDb, 1, 0)];
+        assert_eq!(
+            ar_verdict(&mixed, Some("Mixed-mode CD"), true, 2).0,
+            Verdict::Accurate
+        );
+        assert_eq!(v(&mixed).0, Verdict::CannotCheck);
+        // Nor can silence.
+        let silent = || ar_track(NotInDb, 0, 0);
+        assert_eq!(
+            v(&[ok(), silent(), silent()]),
+            (Verdict::Accurate, "Accurate (2 silent tracks)".into())
+        );
+        assert_eq!(v(&[ok(), silent()]).1, "Accurate (1 silent track)");
+        // A silent last track of a mixed-mode CD counts once: with another
+        // track unchecked, the disc can't be called accurate.
+        let low = || ar_track(LowConfidence, 1, 0);
+        assert_eq!(
+            ar_verdict(&[ok(), low(), silent()], Some("Mixed-mode CD"), true, 2).0,
+            Verdict::CannotCheck
+        );
+    }
 
     fn track(number: u32, offset: i64, status: TrackStatus) -> TrackResult {
         TrackResult {
@@ -2043,6 +2355,7 @@ mod tests {
             dir: PathBuf::new(),
             title: String::new(),
             tracks: Vec::new(),
+            hidden: None,
         };
         let mut result = blank_result(&job);
         result.tracks = tracks.to_vec();
@@ -2085,6 +2398,7 @@ mod tests {
             dir: PathBuf::new(),
             title: String::new(),
             tracks: Vec::new(),
+            hidden: None,
         };
         let mut a = blank_result(&job);
         a.reason = format!("{CTDB_MATCH}1, offset +0)");
@@ -2115,8 +2429,14 @@ mod tests {
             dir: PathBuf::new(),
             title: String::new(),
             tracks: Vec::new(),
+            hidden: None,
         };
         let mut a = blank_result(&job);
+        // An album that couldn't be checked at all, as older versions
+        // cached it: a newer one may accept it.
+        a.reason = "Incomplete album (track numbers not 1..n)".into();
+        assert!(!cached_valid(std::slice::from_ref(&a), &opts));
+        a.verdict = Verdict::Accurate;
         assert!(cached_valid(std::slice::from_ref(&a), &opts));
         a.without_ctdb = true;
         assert!(!cached_valid(std::slice::from_ref(&a), &opts));

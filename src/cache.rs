@@ -311,6 +311,7 @@ mod tests {
             mb_disc_id: None,
             mb_tag_mismatch: None,
             data_track: None,
+            hidden_track: None,
             ctdb_repair: None,
             ctdb_known: false,
             repair_outcome: None,

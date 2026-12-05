@@ -24,6 +24,27 @@ use crate::disc::SECTOR_FRAMES;
 use crate::flacout;
 use crate::parity::{self, Fix, Geometry, MAX_NPAR, ParityEncoder};
 use crate::scan::AlbumJob;
+
+/// The CTDB entry a rip matches, or that its repair matches: the entry's
+/// confidence, and the pressing offset at which the rip lines up with it, in
+/// samples. The offset has AccurateRip's sign (see [`crate::crc::OffsetAccum`]):
+/// positive when the rip's audio is later than the entry's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct CtdbMatch {
+    pub confidence: u32,
+    pub offset: i64,
+}
+
+impl CtdbMatch {
+    /// From an offset as the parity search finds it, which has the opposite
+    /// sign.
+    pub fn new(confidence: u32, parity_offset: i64) -> CtdbMatch {
+        CtdbMatch {
+            confidence,
+            offset: -parity_offset,
+        }
+    }
+}
 use crate::slip::{Realign, Slip};
 
 /// What one CTDB entry says about the rip.
@@ -96,6 +117,10 @@ impl Outcome {
 
 pub struct Analysis {
     pub statuses: Vec<EntryStatus>,
+    /// The TOC each of `statuses`' entries is filed under in CTDB.
+    entry_tocs: Vec<String>,
+    /// The position in `statuses` of the entry `plan` repairs to.
+    plan_index: Option<usize>,
     /// Some track's FLAC MD5 didn't match its audio.
     pub md5_mismatch: bool,
     /// The most confident repair, if any.
@@ -114,15 +139,13 @@ pub struct Analysis {
 impl Analysis {
     pub fn summary(&self) -> String {
         if let Some((confidence, offset)) = self.verified() {
+            let offset = CtdbMatch::new(confidence, offset).offset;
             return format!(
                 "Matches CTDB exactly (confidence {confidence}, offset {offset:+}): the rip is \
                  correct for that version of the disc, so there's nothing to repair"
             );
         }
-        let planned = self.plan.as_ref().map(|p| p.0);
-        match self.statuses.iter().find(|s| {
-            matches!(s, EntryStatus::Repairable { confidence, .. } if Some(*confidence) == planned)
-        }) {
+        match self.best_repairable() {
             Some(EntryStatus::Repairable {
                 confidence,
                 samples,
@@ -158,32 +181,53 @@ impl Analysis {
     /// below [`Analysis::distrust_below`] and a more confident entry is
     /// repairable.
     pub fn verified(&self) -> Option<(u32, i64)> {
+        match self.statuses[self.verified_index()?] {
+            EntryStatus::Verified {
+                confidence, offset, ..
+            } => Some((confidence, offset)),
+            _ => None,
+        }
+    }
+
+    /// The position in `statuses` of the [`verified`](Self::verified) entry.
+    fn verified_index(&self) -> Option<usize> {
         self.statuses
             .iter()
-            .filter_map(|s| match s {
-                EntryStatus::Verified {
-                    confidence, offset, ..
-                } => Some((*confidence, *offset)),
+            .enumerate()
+            .filter_map(|(i, s)| match s {
+                EntryStatus::Verified { confidence, .. } => Some((i, *confidence)),
                 _ => None,
             })
-            .max_by_key(|v| v.0)
-            .filter(|&(conf, _)| {
+            // On a tie, the first: the rip's own layout before the others.
+            .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+            .filter(|&(_, conf)| {
                 conf >= self.distrust_below || self.plan.as_ref().is_none_or(|p| p.0 <= conf)
             })
+            .map(|v| v.0)
+    }
+
+    /// The entry a repair goes to (see [`Analysis::fix_plan`]): the most
+    /// confident one the rip can be repaired to, and of those the one with
+    /// the fewest samples to change.
+    pub fn best_repairable(&self) -> Option<&EntryStatus> {
+        self.plan_index.map(|i| &self.statuses[i])
+    }
+
+    /// The CTDB TOC of the entry that settles the check: the exact match, or
+    /// else the entry a repair goes to. Depends on
+    /// [`Analysis::distrust_below`], so ask after setting it.
+    pub fn toc(&self) -> Option<&str> {
+        let i = self.verified_index().or(self.plan_index)?;
+        self.entry_tocs.get(i).map(String::as_str)
     }
 
     /// The frames `[a, b)` of the rip that the [`verified`](Self::verified)
     /// entry's CRC32 covers.
     fn verified_window(&self) -> Option<(u64, u64)> {
-        let (conf, offset) = self.verified()?;
-        self.statuses.iter().find_map(|s| match s {
-            EntryStatus::Verified {
-                confidence,
-                offset: o,
-                window,
-            } if *confidence == conf && *o == offset => Some(*window),
+        match self.statuses[self.verified_index()?] {
+            EntryStatus::Verified { window, .. } => Some(window),
             _ => None,
-        })
+        }
     }
 
     /// Of the tracks AccurateRip finds don't match (`(index, offset)`), the
@@ -326,9 +370,10 @@ pub fn analyze(
     job: &AlbumJob,
     toc: &str,
     db: &Db,
+    others: Option<db::OtherLayouts>,
     progress: &mut dyn FnMut(f32),
 ) -> Result<Analysis> {
-    let mut pass = Pass::new(job, toc, db)?;
+    let mut pass = Pass::new(job, toc, db)?.with_others(others);
     let notes = decode::decode_album(&job.tracks, false, |_, frames| {
         pass.push(frames);
         progress(pass.pos as f32 / pass.samples as f32);
@@ -353,6 +398,9 @@ pub struct Pass {
     bounds: Arc<[u64]>,
     /// The prefix CRCs at the `bounds` passed so far.
     bound_crcs: Vec<u32>,
+    /// The other layouts' TOCs whose entries are compared too, looked up
+    /// only if this one's settle nothing (see [`Pass::check`]).
+    others: Option<db::OtherLayouts>,
 }
 
 impl Pass {
@@ -405,7 +453,15 @@ impl Pass {
             samples,
             bounds,
             bound_crcs: Vec::new(),
+            others: None,
         }
+    }
+
+    /// Also compares the entries of `others` if the first layout's don't
+    /// settle the check (see [`Pass::check`]).
+    pub fn with_others(mut self, others: Option<db::OtherLayouts>) -> Pass {
+        self.others = others;
+        self
     }
 
     /// Feeds the album's next frames, in order from its first.
@@ -456,13 +512,14 @@ impl Pass {
 
     fn check(self, db: &Db) -> Result<Analysis> {
         let Pass {
-            entries,
+            mut entries,
             stride_frames,
             geo,
             windows,
             enc,
             bounds,
             bound_crcs,
+            others,
             ..
         } = self;
         let prefix = |p: u64| -> Option<u32> {
@@ -485,78 +542,146 @@ impl Pass {
             Some(c)
         };
 
-        let mut statuses = Vec::new();
-        let mut plan: Option<(u32, i64, Vec<Fix>)> = None;
-        for e in &entries {
-            let conf = e.confidence;
-            let not = |reason: &str| EntryStatus::NotRepairable {
-                confidence: conf,
-                reason: reason.into(),
-            };
-            if entry_stride(e) != stride_frames {
-                statuses.push(not("different parity stride"));
-                continue;
-            }
-            // Without CTDB's CRC32 neither a match nor a repair can be confirmed.
-            let Some(crc32) = e.crc32 else {
-                statuses.push(not("CTDB's entry has no CRC32 to check against"));
-                continue;
-            };
-            let Some(head) = entry_syndrome(e) else {
-                statuses.push(not("no syndrome"));
-                continue;
-            };
-            let Some((offset, exact)) = parity::find_offset(&enc, &head) else {
-                statuses.push(not("too different from this rip"));
-                continue;
-            };
-            if exact && window_crc(offset, &[]) == Some(crc32) {
-                statuses.push(EntryStatus::Verified {
-                    confidence: conf,
-                    offset,
-                    window: parity::crc_window(geo, offset),
-                });
-                continue;
-            }
-            let Some(url) = &e.parity_url else {
-                statuses.push(not("differs, and CTDB has no repair data for it"));
-                continue;
-            };
-            let npar = entry_npar(e);
-            let bytes = db::fetch(db, url).context("downloading CTDB parity")?;
-            let Some(full) = parity::bytes_to_syndrome(geo.stride, npar, &bytes) else {
-                statuses.push(not("parity file too short"));
-                continue;
-            };
-            // An old entry's parity may give fewer syndrome words than the
-            // file; the ones it gives must agree.
-            if head.len() > npar || full[..head.len()] != head[..] {
-                statuses.push(not("parity file doesn't match its entry"));
-                continue;
-            }
-            match parity::compute_fixes(&enc, &full, npar, offset) {
-                None => statuses.push(not("too much damage for the repair data")),
-                Some(fixes) if window_crc(offset, &fixes) != Some(crc32) => {
-                    statuses.push(not("corrected audio fails CTDB's CRC check"))
+        // An entry's status, where it lines up with the rip, and its repair.
+        // `bar`: the confidence of the best entry so far, which a less
+        // confident one can't beat, so its repair data isn't downloaded.
+        let evaluate =
+            |e: &CtdbEntry, bar: u32| -> Result<(EntryStatus, Option<i64>, Option<Vec<Fix>>)> {
+                let conf = e.confidence;
+                let not = |reason: &str| {
+                    let status = EntryStatus::NotRepairable {
+                        confidence: conf,
+                        reason: reason.into(),
+                    };
+                    (status, None, None)
+                };
+                if entry_stride(e) != stride_frames {
+                    return Ok(not("different parity stride"));
                 }
-                Some(fixes) => {
-                    let tracks = affected_tracks(&bounds, &fixes);
-                    let samples = fixes.len();
-                    statuses.push(EntryStatus::Repairable {
+                // Without CTDB's CRC32 neither a match nor a repair can be confirmed.
+                let Some(crc32) = e.crc32 else {
+                    return Ok(not("CTDB's entry has no CRC32 to check against"));
+                };
+                let Some(head) = entry_syndrome(e) else {
+                    return Ok(not("no syndrome"));
+                };
+                let Some((offset, exact)) = parity::find_offset(&enc, &head) else {
+                    return Ok(not("too different from this rip"));
+                };
+                let at = |(status, _, fixes)| (status, Some(offset), fixes);
+                if exact && window_crc(offset, &[]) == Some(crc32) {
+                    let status = EntryStatus::Verified {
                         confidence: conf,
                         offset,
-                        samples,
-                        tracks,
-                    });
-                    if plan.as_ref().is_none_or(|p| conf > p.0) {
-                        plan = Some((conf, offset, fixes));
-                    }
+                        window: parity::crc_window(geo, offset),
+                    };
+                    return Ok((status, Some(offset), None));
                 }
+                if bar > conf {
+                    return Ok(at(not(
+                        "a more confident entry matches or repairs this rip",
+                    )));
+                }
+                let Some(url) = &e.parity_url else {
+                    return Ok(at(not("differs, and CTDB has no repair data for it")));
+                };
+                let npar = entry_npar(e);
+                let bytes = db::fetch(db, url).context("downloading CTDB parity")?;
+                let Some(full) = parity::bytes_to_syndrome(geo.stride, npar, &bytes) else {
+                    return Ok(at(not("parity file too short")));
+                };
+                // An old entry's parity may give fewer syndrome words than the
+                // file; the ones it gives must agree.
+                if head.len() > npar || full[..head.len()] != head[..] {
+                    return Ok(at(not("parity file doesn't match its entry")));
+                }
+                Ok(match parity::compute_fixes(&enc, &full, npar, offset) {
+                    None => at(not("too much damage for the repair data")),
+                    Some(fixes) if window_crc(offset, &fixes) != Some(crc32) => {
+                        at(not("corrected audio fails CTDB's CRC check"))
+                    }
+                    Some(fixes) => {
+                        let status = EntryStatus::Repairable {
+                            confidence: conf,
+                            offset,
+                            samples: fixes.len(),
+                            tracks: affected_tracks(&bounds, &fixes),
+                        };
+                        (status, Some(offset), Some(fixes))
+                    }
+                })
+            };
+
+        let mut statuses = Vec::new();
+        let mut entry_tocs = Vec::new();
+        let mut plan: Option<(u32, i64, Vec<Fix>)> = None;
+        let mut plan_index = None;
+        // The most confident entry the rip matches exactly.
+        let mut verified_conf = 0;
+        // Where each entry lines up with the rip, if it does.
+        let mut offsets: Vec<Option<i64>> = vec![None; entries.len()];
+        let mut others = others;
+        let mut from = 0;
+        loop {
+            // Most confident first, so that repair data that can't win isn't
+            // fetched (see `evaluate`).
+            let mut order: Vec<usize> = (from..entries.len()).collect();
+            order.sort_by_key(|&i| std::cmp::Reverse(entries[i].confidence));
+            for i in order {
+                let bar = verified_conf.max(plan.as_ref().map_or(0, |p| p.0));
+                let (status, offset, fixes) = evaluate(&entries[i], bar)?;
+                offsets[i] = offset;
+                match (&status, fixes) {
+                    (EntryStatus::Verified { confidence, .. }, _) => {
+                        verified_conf = verified_conf.max(*confidence);
+                    }
+                    // The most confident entry, and of those the one this rip
+                    // is closest to (as one would pick in CUETools).
+                    (
+                        EntryStatus::Repairable {
+                            confidence, offset, ..
+                        },
+                        Some(fixes),
+                    ) if plan.as_ref().is_none_or(|p| {
+                        *confidence > p.0 || (*confidence == p.0 && fixes.len() < p.2.len())
+                    }) =>
+                    {
+                        plan = Some((*confidence, *offset, fixes));
+                        plan_index = Some(statuses.len());
+                    }
+                    _ => {}
+                }
+                statuses.push(status);
+                entry_tocs.push(entries[i].toc.clone());
+            }
+            // CTDB files entries by TOC and may know the disc in more than one
+            // layout (with or without a data track, a pregap); the most rips
+            // aren't always under the layout this pressing's are. Unless an
+            // exact match settles it (one trusted, see `OtherLayouts::trust`),
+            // the other layouts' entries are compared too: the comparison
+            // doesn't depend on the layout, so the same decode serves them. A
+            // repair doesn't settle it: another layout may hold the rip's own
+            // version of the disc, exactly.
+            let Some(other) = others.take() else {
+                break;
+            };
+            if verified_conf >= other.trust {
+                break;
+            }
+            from = entries.len();
+            for toc in other.tocs(db) {
+                entries.extend(db::ctdb_exact(db, &toc).context("CTDB lookup")?);
+            }
+            offsets.resize(entries.len(), None);
+            if from == entries.len() {
+                break;
             }
         }
         // An exact match rules the plan out: see `Analysis::verified`.
         Ok(Analysis {
             statuses,
+            entry_tocs,
+            plan_index,
             md5_mismatch: false,
             plan,
             bounds,
@@ -641,7 +766,19 @@ pub fn run(
 ) -> (Outcome, String) {
     let first = match slip {
         Some(slip) => crate::slip::run(job, toc, db, slip, dest, progress),
-        None => match analyze(job, toc, db, progress) {
+        None => match analyze(
+            job,
+            toc,
+            db,
+            // Exact matches below the distrust threshold may be the rip's
+            // own (2 if not given: see `verify::weak_ctdb_below`).
+            Some(crate::verify::other_layouts(
+                job,
+                toc,
+                distrust_below.max(2),
+            )),
+            progress,
+        ) {
             Ok(mut a) => {
                 a.distrust_below(distrust_below);
                 // Only an entry too weak to trust (maybe this rip's own
@@ -714,6 +851,7 @@ pub fn finish(
         blind.is_empty(),
     ) {
         let total = analysis.bounds.last().copied().unwrap_or(0);
+        let offset = CtdbMatch::new(conf, offset).offset;
         return (
             Outcome::Blind,
             format!(
@@ -1010,10 +1148,20 @@ fn crc32_shift(mut crc: u32, mut len: u64) -> u32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ctdb_match_offset_has_accuraterips_sign() {
+        // David Ford's Let the Hard Times Roll: AccurateRip finds the rip at
+        // pressing offset +18, CTDB's parity search at -18.
+        let m = CtdbMatch::new(19, -18);
+        assert_eq!(m.offset, 18);
+        assert_eq!(m.confidence, 19);
+    }
+
     /// An analysis whose rip matches one entry exactly, with that entry's
     /// CRC32 covering frames `window` of tracks starting at `bounds`.
     fn verified(bounds: &[u64], window: (u64, u64)) -> Analysis {
         Analysis {
+            entry_tocs: Vec::new(),
             statuses: vec![EntryStatus::Verified {
                 confidence: 10,
                 offset: 0,
@@ -1024,7 +1172,62 @@ mod tests {
             bounds: bounds.into(),
             bound_crcs: Vec::new(),
             distrust_below: 0,
+            plan_index: None,
         }
+    }
+
+    #[test]
+    fn summary_and_toc_follow_the_entry_settling_the_check() {
+        let rep = |confidence, samples| EntryStatus::Repairable {
+            confidence,
+            offset: 0,
+            samples,
+            tracks: vec![5],
+        };
+        let weak = EntryStatus::Verified {
+            confidence: 1,
+            offset: 0,
+            window: (0, 1),
+        };
+        // A weak exact match under the audio-only TOC; the repair the check
+        // planned (see `Pass::check`) goes to the closest of two confidence-2
+        // entries under the TOC with a data track.
+        let mut analysis = Analysis {
+            statuses: vec![weak.clone(), rep(2, 900), rep(2, 32), rep(1, 3)],
+            entry_tocs: ["0:100:200", "0:100:-300:400", "0:100:-300:400", "0:100:200"]
+                .map(String::from)
+                .to_vec(),
+            plan_index: Some(2),
+            md5_mismatch: false,
+            plan: Some((2, 0, Vec::new())),
+            bounds: vec![0, 100].into(),
+            bound_crcs: Vec::new(),
+            distrust_below: 0,
+        };
+        assert_eq!(analysis.toc(), Some("0:100:200"));
+        assert!(
+            analysis
+                .summary()
+                .starts_with("Matches CTDB exactly (confidence 1")
+        );
+        // Distrusted, the weak match gives way to the repair.
+        analysis.distrust_below(2);
+        assert_eq!(analysis.toc(), Some("0:100:-300:400"));
+        assert!(
+            analysis
+                .summary()
+                .starts_with("Repairable: 32 samples differ in track 5 (CTDB confidence 2)")
+        );
+        // Two exact matches as confident: the rip's own layout, compared
+        // first, settles it.
+        let analysis = Analysis {
+            statuses: vec![weak.clone(), weak],
+            entry_tocs: ["0:100:200", "0:100:-300:400"].map(String::from).to_vec(),
+            plan_index: None,
+            plan: None,
+            ..analysis
+        };
+        assert_eq!(analysis.toc(), Some("0:100:200"));
     }
 
     #[test]
@@ -1086,6 +1289,7 @@ mod tests {
             dir: dir.clone(),
             title: String::new(),
             tracks: tracks.iter().map(|p| crate::scan::probe_track(p)).collect(),
+            hidden: None,
         };
         let mut pass = Pass::from_entries(track_bounds(&job).unwrap(), Vec::new(), OLD_STRIDE);
         let notes = decode::decode_album(&job.tracks, false, |_, f| pass.push(f));

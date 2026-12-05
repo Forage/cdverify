@@ -389,6 +389,7 @@ impl App {
             _ => 0,
         };
         let paths: Vec<PathBuf> = album.tracks.iter().map(|t| t.path.clone()).collect();
+        let hidden = album.hidden_track.clone();
         let (tx, db) = (r.tx.clone(), r.db.clone());
         let Some(out) = &r.out else {
             self.message = Some("No home folder for repaired copies; pass --repair DIR".into());
@@ -403,11 +404,14 @@ impl App {
             let (outcome, msg) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut files = paths.clone();
                 files.extend(crate::scan::cue_files_beside(&paths));
-                let tracks = crate::scan::probe_files(&files);
+                files.extend(hidden.clone());
+                let mut tracks = crate::scan::probe_files(&files);
+                let hidden = crate::scan::order_tracks(&mut tracks);
                 let job = crate::scan::AlbumJob {
                     dir: dir.clone(),
                     title: title.clone(),
                     tracks,
+                    hidden,
                 };
                 let mut last = 0;
                 let mut progress = |f: f32| {

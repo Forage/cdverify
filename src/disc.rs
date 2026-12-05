@@ -27,11 +27,13 @@ impl DiscId {
         DiscId::from_toc(&offsets, None, leadout)
     }
 
-    /// Builds the disc ID of an Enhanced CD (CD-Extra): the audio tracks are
-    /// followed by a data track at `data_start`, and `leadout` is the end of
-    /// the data track.
-    pub fn with_data_track(sectors: &[u32], data_start: u32, leadout: u32) -> DiscId {
-        DiscId::from_toc(&audio_offsets(sectors), Some(data_start), leadout)
+    /// Builds the disc ID of an Enhanced CD (CD-Extra): the audio tracks,
+    /// from `pregap` on (0, or after hidden track one audio), are followed by
+    /// a data track at `data_start`, and `leadout` is the end of the data
+    /// track.
+    pub fn with_data_track(sectors: &[u32], pregap: u32, data_start: u32, leadout: u32) -> DiscId {
+        let offsets: Vec<u32> = audio_offsets(sectors).iter().map(|o| o + pregap).collect();
+        DiscId::from_toc(&offsets, Some(data_start), leadout)
     }
 
     /// Builds the disc ID of a mixed-mode CD whose first track is data (e.g.
@@ -228,7 +230,7 @@ mod tests {
         ];
         let sectors: Vec<u32> = offsets.array_windows().map(|[a, b]| b - a).collect();
         // The data track follows the audio session's lead-out/lead-in gap of 11400 sectors.
-        let id = DiscId::with_data_track(&sectors, 144061 + 11400, 214798);
+        let id = DiscId::with_data_track(&sectors, 0, 144061 + 11400, 214798);
         assert_eq!(id.file_name(), "dBAR-009-000bb659-00586ea9-7c0b2f0a.bin");
     }
 

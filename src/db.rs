@@ -108,8 +108,13 @@ impl Db {
 /// A real disc layout that the audio files alone don't reveal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TocLayout {
-    /// Enhanced CD: data track after the audio, at `start`.
-    DataLast { start: u32, leadout: u32 },
+    /// Enhanced CD: data track after the audio, at `start`; track 1 starts
+    /// at `pregap` (0, or hidden track one audio before it).
+    DataLast {
+        pregap: u32,
+        start: u32,
+        leadout: u32,
+    },
     /// Data track 1 (game CDs), with the audio starting at `audio_start`.
     DataFirst { audio_start: u32, leadout: u32 },
     /// Audio only, but track 1 starts at `start` after a pregap that wasn't ripped.
@@ -229,8 +234,12 @@ pub fn ctdb_toc(offsets: &[u32], audio_end: u32, layout: Option<TocLayout>) -> S
     let parts = match layout {
         None => join(0),
         Some(TocLayout::Pregap { start }) => join(start),
-        Some(TocLayout::DataLast { start, leadout }) => {
-            let mut p = join(0);
+        Some(TocLayout::DataLast {
+            pregap,
+            start,
+            leadout,
+        }) => {
+            let mut p = join(pregap);
             p.pop();
             p.extend([format!("-{start}"), leadout.to_string()]);
             p
@@ -252,6 +261,55 @@ pub fn ctdb_toc(offsets: &[u32], audio_end: u32, layout: Option<TocLayout>) -> S
 /// Asks CTDB for full TOCs of discs whose audio tracks start at `offsets`
 /// (relative to the first) and end at `audio_end`, and returns each layout
 /// other than the plain one, most confident first.
+/// The layouts CTDB may know an album in besides the one a check looks up
+/// first (`toc`), whose entries the check compares too if that one's don't
+/// settle it (see `repair::Pass`).
+#[derive(Debug, Clone)]
+pub struct OtherLayouts {
+    /// Where the album's tracks start, from 0, and where its audio ends.
+    pub offsets: Vec<u32>,
+    pub audio_end: u32,
+    /// The layout an image's CUE sheet or a hidden track's file gives.
+    pub known: Option<TocLayout>,
+    pub toc: String,
+    /// An exact match from at least this many submissions settles the
+    /// check; a weaker one may be the rip's own submission.
+    pub trust: u32,
+}
+
+impl OtherLayouts {
+    /// The TOCs of the other layouts CTDB has entries for, at most four:
+    /// the audio tracks alone, `known`, and those its entries show (a data
+    /// track, a pregap, or both). Not a data track before the audio: its
+    /// entries' audio sits elsewhere.
+    pub fn tocs(&self, db: &Db) -> Vec<String> {
+        let mut candidates: Vec<Option<TocLayout>> = vec![None, self.known];
+        candidates.extend(
+            ctdb_layouts(db, &self.offsets, self.audio_end)
+                .unwrap_or_default()
+                .into_iter()
+                .map(Some),
+        );
+        let mut out: Vec<String> = Vec::new();
+        for layout in candidates {
+            if matches!(layout, Some(TocLayout::DataFirst { .. })) {
+                continue;
+            }
+            let toc = ctdb_toc(&self.offsets, self.audio_end, layout);
+            if toc == self.toc || out.contains(&toc) {
+                continue;
+            }
+            if ctdb_repair_info(db, &toc).ok().flatten().is_some() {
+                out.push(toc);
+            }
+            if out.len() == 4 {
+                break;
+            }
+        }
+        out
+    }
+}
+
 pub fn ctdb_layouts(db: &Db, offsets: &[u32], audio_end: u32) -> Result<Vec<TocLayout>> {
     let entries = ctdb_lookup(db, &ctdb_toc(offsets, audio_end, None), true)?;
     Ok(layouts_from_entries(&entries, offsets, audio_end))
@@ -369,11 +427,17 @@ pub fn layout_from_toc(toc: &str, offsets: &[u32], audio_end: u32) -> Option<Toc
             },
         )
     } else if parts.len() == n + 2 {
-        // Audio tracks (starting at 0), data track, lead-out.
+        // Audio tracks (track 1 at 0, or after a pregap), data track, lead-out.
+        let pregap = num(parts[0])?;
         let start = num(parts[n].strip_prefix('-')?)?;
         let leadout = num(parts[n + 1])?;
-        (audio_at(&parts, 0) && start >= audio_end && leadout > start)
-            .then_some(TocLayout::DataLast { start, leadout })
+        (audio_at(&parts, pregap) && start >= pregap + audio_end && leadout > start).then_some(
+            TocLayout::DataLast {
+                pregap,
+                start,
+                leadout,
+            },
+        )
     } else if parts.len() == n + 1 {
         // Audio only: the same tracks shifted by a pregap before track 1.
         let start = num(parts[0])?;
@@ -424,10 +488,12 @@ mod tests {
             layouts_from_entries(&parse_ctdb_entries(xml), &[0, 100], 200),
             vec![
                 TocLayout::DataLast {
+                    pregap: 0,
                     start: 11600,
                     leadout: 20000
                 },
                 TocLayout::DataLast {
+                    pregap: 0,
                     start: 11600,
                     leadout: 19000
                 },
@@ -520,10 +586,22 @@ mod tests {
         assert_eq!(
             layout_from_toc("0:100:-300:400", offsets, end),
             Some(TocLayout::DataLast {
+                pregap: 0,
                 start: 300,
                 leadout: 400
             })
         );
+        // Hidden track one audio before track 1 and a data track after the
+        // audio, both on one disc (Calexico, Feast of Wire).
+        let both = TocLayout::DataLast {
+            pregap: 50,
+            start: 500,
+            leadout: 600,
+        };
+        assert_eq!(layout_from_toc("50:150:-500:600", offsets, end), Some(both));
+        assert_eq!(ctdb_toc(offsets, end, Some(both)), "50:150:-500:600");
+        // The data track can't start inside the audio.
+        assert_eq!(layout_from_toc("50:150:-200:600", offsets, end), None);
     }
 
     #[test]
@@ -553,6 +631,7 @@ mod tests {
                 offsets,
                 end,
                 Some(TocLayout::DataLast {
+                    pregap: 0,
                     start: 11600,
                     leadout: 20000
                 })
@@ -574,6 +653,7 @@ mod tests {
         for layout in [
             TocLayout::Pregap { start: 37 },
             TocLayout::DataLast {
+                pregap: 0,
                 start: 11600,
                 leadout: 20000,
             },

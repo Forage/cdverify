@@ -330,17 +330,43 @@ pub struct AlbumJob {
     pub dir: PathBuf,
     pub title: String,
     pub tracks: Vec<TrackInfo>,
+    /// Hidden track one audio in a file of its own (whipper's `00. Hidden
+    /// Track One Audio.flac`), left out of the album: see [`take_hidden`].
+    pub hidden: Option<TrackInfo>,
 }
 
 impl AlbumJob {
-    /// Sectors before track 1 in a CD image (hidden track one audio), which
-    /// the image's CUE sheet places on the disc.
+    /// Sectors before track 1 (hidden track one audio): where a CD image's
+    /// CUE sheet places track 1, or the length of a hidden track's file.
     pub fn pregap(&self) -> u32 {
         self.tracks
             .first()
             .and_then(|t| t.image_start)
+            .or_else(|| self.hidden.as_ref().and_then(|h| h.frames))
             .map_or_default(|s| (s / SECTOR_FRAMES) as u32)
     }
+}
+
+/// Puts an album's tracks in order and takes out the file of hidden track
+/// one audio, if there is one (see [`take_hidden`]): what an album's tracks
+/// need, wherever they were probed.
+pub fn order_tracks(tracks: &mut Vec<TrackInfo>) -> Option<TrackInfo> {
+    tracks.sort_by(|a, b| a.number.cmp(&b.number).then(a.path.cmp(&b.path)));
+    take_hidden(tracks)
+}
+
+/// Takes hidden track one audio out of an album's tracks, sorted by number:
+/// a file numbered 0 before track 1, of whole CD sectors. Neither database
+/// covers it; its length places track 1 on the disc.
+pub fn take_hidden(tracks: &mut Vec<TrackInfo>) -> Option<TrackInfo> {
+    let first = tracks.first()?;
+    (first.number == Some(0)
+        && first.image_start.is_none()
+        && tracks.get(1).is_some_and(|t| t.number == Some(1))
+        && first
+            .frames
+            .is_some_and(|f| f > 0 && f % SECTOR_FRAMES == 0))
+    .then(|| tracks.remove(0))
 }
 
 type GroupKey = (Option<String>, Option<u32>, Option<PathBuf>);
@@ -407,7 +433,7 @@ pub fn group(dir: &Path, tracks: Vec<TrackInfo>) -> Vec<AlbumJob> {
         .zip(multi_disc)
         .map(
             |((((album, disc, image), mut tracks), shared), multi_disc)| {
-                tracks.sort_by(|a, b| a.number.cmp(&b.number).then(a.path.cmp(&b.path)));
+                let hidden = order_tracks(&mut tracks);
                 let artist = tracks.iter().find_map(|t| t.artist.clone());
                 let mut title = match (artist, album) {
                     (Some(ar), Some(al)) => format!("{ar} - {al}"),
@@ -424,6 +450,7 @@ pub fn group(dir: &Path, tracks: Vec<TrackInfo>) -> Vec<AlbumJob> {
                     dir: dir.to_path_buf(),
                     title,
                     tracks,
+                    hidden,
                 }
             },
         )
@@ -468,6 +495,7 @@ mod tests {
             dir: PathBuf::new(),
             title: String::new(),
             tracks,
+            hidden: None,
         };
         assert_eq!(job.pregap(), 10);
         // A sheet running past the end of the audio doesn't fit.
@@ -511,5 +539,35 @@ mod tests {
         assert_eq!(number_from_name(Path::new("2024-09-01 Song.flac")), None);
         assert_eq!(number_from_name(Path::new("1999 Song.flac")), None);
         assert_eq!(number_from_name(Path::new("203 Song.flac")), Some(3));
+    }
+
+    #[test]
+    fn hidden_track_one_audio() {
+        let track = |number: u32, sectors: u64| TrackInfo {
+            path: format!("{number:02}.flac").into(),
+            album: Some("A".into()),
+            number: Some(number),
+            frames: Some(588 * sectors),
+            ..Default::default()
+        };
+        let jobs = group(
+            Path::new("/m"),
+            vec![track(1, 300), track(0, 37), track(2, 400)],
+        );
+        let [job] = &jobs[..] else { panic!() };
+        assert_eq!(job.tracks.len(), 2);
+        assert_eq!(job.hidden.as_ref().map(|h| h.number), Some(Some(0)));
+        assert_eq!(job.pregap(), 37);
+        // Not whole sectors: no place on a disc, so left in (and the album
+        // can't be checked).
+        let odd = TrackInfo {
+            frames: Some(588 * 37 + 1),
+            ..track(0, 0)
+        };
+        let jobs = group(Path::new("/m"), vec![odd, track(1, 300)]);
+        assert!(jobs[0].hidden.is_none());
+        // A track 0 without a track 1 isn't before anything.
+        let jobs = group(Path::new("/m"), vec![track(0, 37), track(2, 300)]);
+        assert!(jobs[0].hidden.is_none());
     }
 }
