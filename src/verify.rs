@@ -1441,7 +1441,9 @@ fn ar_verdict(
         let missing = count(TrackStatus::NotInDb);
         let mut parts = Vec::new();
         if low > 0 {
-            parts.push(format!("{low} of {n} tracks below confidence {min_confidence}"));
+            parts.push(format!(
+                "{low} of {n} tracks below confidence {min_confidence}"
+            ));
         }
         if missing > 0 {
             parts.push(format!("{missing} of {n} tracks not in AccurateRip"));
