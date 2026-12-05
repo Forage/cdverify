@@ -669,8 +669,11 @@ impl Pass {
                 break;
             }
             from = entries.len();
+            // Best effort, like `OtherLayouts::tocs`: this layout's entries
+            // are already compared, and a failed lookup of another's only
+            // leaves it out.
             for toc in other.tocs(db) {
-                entries.extend(db::ctdb_exact(db, &toc).context("CTDB lookup")?);
+                entries.extend(db::ctdb_exact(db, &toc).unwrap_or_default());
             }
             offsets.resize(entries.len(), None);
             if from == entries.len() {
