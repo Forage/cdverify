@@ -830,9 +830,11 @@ const CTDB_OUTVOTES: &str = "AccurateRip outvoted:";
 /// confidence is at least `weak_below` and greater than that of every
 /// AccurateRip checksum a track disagrees with: a lone AccurateRip
 /// submission with read errors of its own shouldn't outweigh several CTDB
-/// submissions that agree with the rip. The mismatched tracks keep their
-/// status, as AccurateRip's side of the story. Not for sample slips, which
-/// CTDB matches can't settle. Returns whether the verdict changed.
+/// submissions that agree with the rip. Every track AccurateRip doesn't
+/// call accurate becomes accurate by CTDB, which vouches for the whole
+/// disc; the reason keeps AccurateRip's side of the story. Not for sample
+/// slips, which CTDB matches can't settle. Returns whether the verdict
+/// changed.
 pub fn ctdb_outvotes(album: &mut AlbumResult, ctdb: (u32, i64), weak_below: u32) -> bool {
     let (confidence, offset) = ctdb;
     let mismatched = || {
@@ -873,6 +875,14 @@ pub fn ctdb_outvotes(album: &mut AlbumResult, ctdb: (u32, i64), weak_below: u32)
         if tracks.contains(',') { "s" } else { "" },
     );
     album.recheck = false;
+    for t in &mut album.tracks {
+        if matches!(
+            t.status,
+            TrackStatus::Mismatch | TrackStatus::NotInDb | TrackStatus::LowConfidence
+        ) {
+            t.status = TrackStatus::AccurateCtdb;
+        }
+    }
     true
 }
 
@@ -885,6 +895,19 @@ pub fn undo_ctdb_outvote(album: &mut AlbumResult, min_confidence: u32) {
         .data_track
         .as_deref()
         .is_some_and(|d| d.starts_with("Mixed-mode"));
+    // AccurateRip's statuses, from what it found: only mismatches record
+    // the confidence they disagree with.
+    for t in &mut album.tracks {
+        if t.status == TrackStatus::AccurateCtdb {
+            t.status = if t.disputed.is_some() {
+                TrackStatus::Mismatch
+            } else if t.confidence > 0 {
+                TrackStatus::LowConfidence
+            } else {
+                TrackStatus::NotInDb
+            };
+        }
+    }
     (album.verdict, album.reason) = ar_verdict(
         &album.tracks,
         album.data_track.as_deref(),
@@ -951,6 +974,13 @@ pub fn cached_valid(albums: &[AlbumResult], opts: &Options) -> bool {
                 && a.tracks
                     .iter()
                     .any(|t| t.status == TrackStatus::Mismatch && t.disputed.is_none()))
+        })
+        // Albums CTDB outvoted AccurateRip on before their tracks were
+        // marked accurate too.
+        && albums.iter().all(|a| {
+            !(a.verdict == Verdict::Accurate
+                && a.reason.contains(CTDB_OUTVOTES)
+                && a.tracks.iter().any(|t| t.status == TrackStatus::Mismatch))
         })
         // Weak CTDB matches accepted without asking AccurateRip.
         && albums.iter().all(|a| !unchecked_weak_ctdb(a, opts))
@@ -2266,11 +2296,41 @@ mod tests {
             "Accurate (matches CTDB, confidence 4, offset +0); AccurateRip outvoted: \
              2 of 12 tracks do not match (tracks 2, 5, confidence 1)"
         );
-        // AccurateRip's side stays on the tracks.
-        assert_eq!(a.tracks[1].status, TrackStatus::Mismatch);
+        // CTDB vouches for every track; AccurateRip's own matches stay.
+        let statuses: Vec<_> = a.tracks.iter().map(|t| t.status).collect();
+        assert_eq!(statuses[0], TrackStatus::Accurate);
+        assert!(
+            statuses[1..2]
+                .iter()
+                .chain(&statuses[4..])
+                .all(|&s| s == TrackStatus::AccurateCtdb)
+        );
+        // Marked by the first version of the rule: checked again.
+        let mut old = a.clone();
+        old.tracks[1].status = TrackStatus::Mismatch;
+        let opts = Options {
+            min_confidence: 1,
+            use_tags: true,
+            offset_range: 2939,
+            max_candidates: 4,
+            use_ctdb: true,
+            ctdb_first: false,
+            ctdb_only: false,
+        };
+        assert!(cached_valid(std::slice::from_ref(&a), &opts));
+        assert!(!cached_valid(&[old], &opts));
         undo_ctdb_outvote(&mut a, 1);
         assert_eq!(a.verdict, Verdict::RipErrors);
         assert_eq!(a.reason, before);
+        let restored: Vec<_> = a.tracks.iter().map(|t| t.status).collect();
+        assert_eq!(
+            restored,
+            lone_bad_submission()
+                .tracks
+                .iter()
+                .map(|t| t.status)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
