@@ -2,6 +2,7 @@
 
 //! Decoding audio files to packed 16-bit stereo frames with Symphonia.
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::path::Path;
 
@@ -15,6 +16,82 @@ use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 
 use crate::scan::TrackInfo;
+
+/// What [`decode_album`] tells a [`TrackHook`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decoding {
+    /// A decode of the whole album starts (the first is pass 1).
+    Pass,
+    /// Decoding reached track `k` (0-based).
+    Track(usize),
+    /// Writing a repaired copy started on the file holding track `track`
+    /// (0-based): the `nth` (0-based) of `of` files to write.
+    Writing { track: usize, nth: usize, of: usize },
+}
+
+pub type TrackHook = Box<dyn FnMut(Decoding)>;
+
+thread_local! {
+    /// Told where [`decode_album`] is, for per-track progress. Per thread,
+    /// so a worker sees its own album's decodes, without passing the hook
+    /// through every check that decodes.
+    static TRACK_HOOK: RefCell<Option<TrackHook>> = const { RefCell::new(None) };
+    /// Set while a repair is written (see [`while_writing`]).
+    static WRITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs its closure when dropped, so state set for a call is put back
+/// even if the call panics (workers catch panics and go on).
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)()
+    }
+}
+
+/// Runs `f` with `hook` as this thread's [`TRACK_HOOK`].
+pub fn with_track_hook<R>(hook: TrackHook, f: impl FnOnce() -> R) -> R {
+    let mut was = TRACK_HOOK.with(|h| h.borrow_mut().replace(hook));
+    let _reset = OnDrop(move || TRACK_HOOK.with(|h| *h.borrow_mut() = was.take()));
+    f()
+}
+
+/// Runs `f`, a decode that's part of writing a repair rather than a check:
+/// its passes and tracks aren't reported, only the files [`writing`]
+/// starts.
+pub fn while_writing<R>(f: impl FnOnce() -> R) -> R {
+    let was = WRITING.with(|w| w.replace(true));
+    let _reset = OnDrop(move || WRITING.with(|w| w.set(was)));
+    f()
+}
+
+/// Tells this thread's hook that writing a repaired file started.
+pub fn writing(track: usize, nth: usize, of: usize) {
+    tell(Decoding::Writing { track, nth, of });
+}
+
+fn tell(d: Decoding) {
+    if WRITING.with(|w| w.get()) && matches!(d, Decoding::Pass | Decoding::Track(_)) {
+        return;
+    }
+    TRACK_HOOK.with(|h| {
+        if let Some(hook) = h.borrow_mut().as_mut() {
+            hook(d);
+        }
+    });
+}
+
+/// The track holding album position `pos`, given where each track starts.
+/// Positions only grow while decoding, so the search starts at track `from`.
+fn track_at(starts: &[u64], from: usize, pos: u64) -> usize {
+    from + starts
+        .get(from + 1..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|&&s| s <= pos)
+        .count()
+}
 
 pub struct Opened {
     pub format: Box<dyn FormatReader>,
@@ -139,6 +216,24 @@ pub fn decode_album(
     let mut notes = vec![None; tracks.len()];
     let mut album_pos = 0u64;
     let mut k = 0;
+    // Where each track starts in the album, and the track decoding is in.
+    let starts: Vec<u64> = tracks
+        .iter()
+        .scan(0u64, |acc, t| {
+            let start = *acc;
+            *acc += t.frames.unwrap_or(0);
+            Some(start)
+        })
+        .collect();
+    let mut current = None;
+    let mut reached = |pos: u64| {
+        let k = track_at(&starts, current.unwrap_or(0), pos);
+        if current != Some(k) {
+            current = Some(k);
+            tell(Decoding::Track(k));
+        }
+    };
+    tell(Decoding::Pass);
     while k < tracks.len() {
         let path = &tracks[k].path;
         let end = tracks[k..]
@@ -157,7 +252,9 @@ pub fn decode_album(
             let a = skip.saturating_sub(file_pos).min(n) as usize;
             let b = (skip + len).saturating_sub(file_pos).min(n) as usize;
             if a < b {
-                sink(album_pos + file_pos + a as u64 - skip, &frames[a..b]);
+                let pos = album_pos + file_pos + a as u64 - skip;
+                reached(pos);
+                sink(pos, &frames[a..b]);
             }
             file_pos += n;
         });
@@ -193,4 +290,45 @@ pub fn decode_album(
         k = end;
     }
     notes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_leaves_no_hook_or_writing_flag_behind() {
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let hook = |seen: &Arc<Mutex<Vec<usize>>>| -> TrackHook {
+            let seen = seen.clone();
+            Box::new(move |d| {
+                if let Decoding::Track(k) = d {
+                    seen.lock().unwrap().push(k);
+                }
+            })
+        };
+        let panicked = std::panic::catch_unwind(|| {
+            with_track_hook(hook(&seen), || while_writing(|| panic!("decoder")))
+        });
+        assert!(panicked.is_err());
+        // Neither the hook nor the writing flag outlived the panic.
+        tell(Decoding::Track(1));
+        assert!(seen.lock().unwrap().is_empty());
+        with_track_hook(hook(&seen), || tell(Decoding::Track(2)));
+        assert_eq!(*seen.lock().unwrap(), [2]);
+    }
+
+    #[test]
+    fn track_at_finds_the_track_holding_a_position() {
+        let starts = [0, 100, 250, 400];
+        assert_eq!(track_at(&starts, 0, 0), 0);
+        assert_eq!(track_at(&starts, 0, 99), 0);
+        assert_eq!(track_at(&starts, 0, 100), 1);
+        // A run of frames can skip a short track.
+        assert_eq!(track_at(&starts, 1, 260), 2);
+        assert_eq!(track_at(&starts, 2, 999), 3);
+        assert_eq!(track_at(&starts, 3, 999), 3);
+        assert_eq!(track_at(&[0], 0, 5), 0);
+    }
 }

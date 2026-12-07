@@ -1315,6 +1315,7 @@ fn write(
                 && let Some(&(first, _)) = files.get(next_file)
                 && bounds[first] == pos
             {
+                decode::writing(first, next_file, files.len());
                 current = Some((next_file, start_file(job, bounds, files[next_file])?));
                 next_file += 1;
             }
@@ -1347,8 +1348,10 @@ fn write(
         }
     };
     let mut spliced = Spliced::new(splice.clone(), total);
-    let notes = decode::decode_album(&job.tracks, false, |_, frames| {
-        spliced.push(frames, &mut sink);
+    let notes = decode::while_writing(|| {
+        decode::decode_album(&job.tracks, false, |_, frames| {
+            spliced.push(frames, &mut sink);
+        })
     });
     spliced.finish(&mut sink);
     drop(sink);

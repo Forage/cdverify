@@ -9,6 +9,7 @@ mod cue;
 mod db;
 mod decode;
 mod disc;
+mod events;
 mod flacout;
 mod parity;
 mod repair;
@@ -64,6 +65,11 @@ struct Cli {
     /// No TUI: print one line per album and write the report when done.
     #[arg(long)]
     headless: bool,
+    /// Like --headless, but print progress and results as JSON Lines (one
+    /// JSON object per line, described in JSON.md), for programs that run
+    /// cdverify.
+    #[arg(long)]
+    json: bool,
     /// Don't ask the CUETools database (CTDB) for the data track of Enhanced
     /// CDs that AccurateRip doesn't know by their audio tracks alone.
     #[arg(long)]
@@ -100,7 +106,8 @@ struct Cli {
 }
 
 fn main() -> Result<std::process::ExitCode> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    cli.headless |= cli.json;
     if !cli.dir.is_dir() {
         anyhow::bail!("{} is not a folder", cli.dir.display());
     }
@@ -157,6 +164,7 @@ fn main() -> Result<std::process::ExitCode> {
         repair_opts,
         db,
         tx,
+        cli.json,
     );
 
     let mut app = App::new(cli.report.clone(), cli.skip_non_cd, cache, cache_path);
@@ -167,9 +175,18 @@ fn main() -> Result<std::process::ExitCode> {
         (_, _, true) => "CTDB + AccurateRip",
         (_, _, false) => "AccurateRip + CTDB",
     };
+    if cli.json {
+        let mode = match (cli.no_ctdb, cli.ctdb_only, ctdb_first) {
+            (true, _, _) => "ar-only",
+            (_, true, _) => "ctdb-only",
+            (_, _, true) => "ctdb-first",
+            (_, _, false) => "ar-first",
+        };
+        events::emit(events::hello(&root, mode, cli.repair.as_deref()));
+    }
     app.root = Some(root);
     if cli.headless {
-        run_headless(&mut app, rx)
+        run_headless(&mut app, rx, cli.json.then(events::Emitter::default))
     } else {
         let mut terminal = ratatui::init();
         execute!(std::io::stdout(), EnableMouseCapture)?;
@@ -432,6 +449,7 @@ fn start(
     ro: RepairOptions,
     db: Arc<Db>,
     tx: Sender<Event>,
+    json: bool,
 ) {
     thread::spawn(move || {
         let folders = scan::find_folders(&root);
@@ -460,6 +478,7 @@ fn start(
                             prior.as_deref(),
                             &ro,
                             &tx,
+                            json,
                         )
                     }));
                     let event = done.unwrap_or_else(|panic| {
@@ -499,6 +518,41 @@ fn has_repaired_copy(
         .any(|name| dest.join(name).is_file())
 }
 
+/// A hook that turns where an album's decodes and repair writing are into
+/// Track events.
+fn track_hook(
+    tx: &Sender<Event>,
+    worker: usize,
+    dir: &std::path::Path,
+    job: &scan::AlbumJob,
+) -> decode::TrackHook {
+    let (tx, title, dir) = (tx.clone(), job.title.clone(), dir.to_path_buf());
+    let numbers: Vec<u32> = (job.tracks.iter().enumerate())
+        .map(|(k, t)| t.number.unwrap_or(k as u32 + 1))
+        .collect();
+    let mut pass = 0;
+    Box::new(move |d| {
+        let (phase, k, index, tracks) = match d {
+            decode::Decoding::Pass => {
+                pass += 1;
+                return;
+            }
+            decode::Decoding::Track(k) => ("check", k, k, numbers.len()),
+            decode::Decoding::Writing { track, nth, of } => ("repair", track, nth, of),
+        };
+        let _ = tx.send(Event::Track {
+            worker,
+            dir: dir.clone(),
+            album: title.clone(),
+            number: numbers[k],
+            index,
+            tracks,
+            pass,
+            phase,
+        });
+    })
+}
+
 /// Checks one folder, or takes its results from `prior`, and returns its
 /// `Done` event.
 #[expect(
@@ -516,6 +570,7 @@ fn check_folder(
     prior: Option<&Cache>,
     ro: &RepairOptions,
     tx: &Sender<Event>,
+    json: bool,
 ) -> Event {
     let stamps = cache::stamps(files);
     let other_opts = Options {
@@ -552,18 +607,25 @@ fn check_folder(
             .and_then(|(c, s)| c.get_other(dir, s))
             .is_some_and(|a| verify::stale_ctdb_match(&a));
     if let Some(albums) = cached(false).filter(|_| !stale_other) {
+        // The other mode's results too, if cached, for --json's
+        // `other_mode` (the app doesn't store them again).
+        let other = (json && both).then(|| cached(true)).flatten();
         return Event::Done {
             worker,
             dir: dir.to_path_buf(),
             stamps,
             from_cache: true,
             albums,
-            other: None,
+            other,
         };
     }
     let other_hit = both.then(|| cached(true)).flatten();
     let label = dir.trim_prefix(root).display().to_string();
-    let _ = tx.send(Event::Started { worker, label });
+    let _ = tx.send(Event::Started {
+        worker,
+        dir: dir.to_path_buf(),
+        label,
+    });
     let tracks = scan::probe_files(files);
     let jobs = scan::group(dir, tracks);
     let n = jobs.len() as f32;
@@ -584,7 +646,12 @@ fn check_folder(
                 });
             };
             let other = other_hit.as_mut().and_then(Iterator::next);
-            check_album(job, root, db, opts, both, ro, other, &mut progress)
+            let check = || check_album(job, root, db, opts, both, ro, other, &mut progress);
+            // Only --json shows which track is being decoded.
+            match json {
+                true => decode::with_track_hook(track_hook(tx, worker, dir, job), check),
+                false => check(),
+            }
         })
         .unzip();
     Event::Done {
@@ -623,37 +690,70 @@ fn run_tui(
 }
 
 /// Fails (exit status 1) if the workers stopped before every folder was
-/// checked.
-fn run_headless(app: &mut App, rx: Receiver<Event>) -> Result<std::process::ExitCode> {
+/// checked. With `json`, prints JSON Lines instead of text.
+fn run_headless(
+    app: &mut App,
+    rx: Receiver<Event>,
+    mut json: Option<events::Emitter>,
+) -> Result<std::process::ExitCode> {
     while !app.finished() {
         let Ok(ev) = rx.recv() else { break };
-        if let Event::Done { albums, .. } = &ev {
-            for a in albums
-                .iter()
-                .filter(|a| !app.skip_non_cd || !app::is_non_cd(a))
-            {
-                println!("{:<18} {}  [{}]", a.verdict.label(), a.title, a.reason);
-                if let Some(r) = &a.repair {
-                    println!("{:<18} {r}", "");
+        let skip_non_cd = app.skip_non_cd;
+        let shown = |a: &verify::AlbumResult| !skip_non_cd || !app::is_non_cd(a);
+        match &mut json {
+            Some(e) => e.lines(&ev, shown).into_iter().for_each(events::emit),
+            None => {
+                if let Event::Done { albums, .. } = &ev {
+                    for a in albums.iter().filter(|a| shown(a)) {
+                        println!("{:<18} {}  [{}]", a.verdict.label(), a.title, a.reason);
+                        if let Some(r) = &a.repair {
+                            println!("{:<18} {r}", "");
+                        }
+                    }
                 }
             }
         }
         app.handle(ev);
+        // Nobody reads the rest (`cdverify --json lib | head`): stop, but
+        // keep what's been checked so far.
+        if events::reader_gone() {
+            break;
+        }
     }
+    // In JSON mode, problems go to standard output too, as warnings.
+    let warn = |msg: &str| match json {
+        Some(_) => events::emit(events::warning(msg)),
+        None => eprintln!("{msg}"),
+    };
     if !app.finished() {
-        eprintln!("Workers stopped before every folder was checked");
+        warn("Workers stopped before every folder was checked");
     }
     if let Err(e) = app.save_cache() {
-        eprintln!("{e}");
+        warn(&e);
     }
-    let (json, txt) = report::write(&app.report_path, &app.albums)?;
-    eprintln!(
-        "{} of {} folders from cache ({})",
-        app.cached,
-        app.done,
-        app.cache_path.display()
-    );
-    eprintln!("Report written to {} and {}", json.display(), txt.display());
+    let (json_path, txt) = report::write(&app.report_path, &app.albums)?;
+    match json {
+        Some(_) => events::emit(events::finished(
+            app.finished(),
+            app.done,
+            app.cached,
+            &json_path,
+            &txt,
+        )),
+        None => {
+            eprintln!(
+                "{} of {} folders from cache ({})",
+                app.cached,
+                app.done,
+                app.cache_path.display()
+            );
+            eprintln!(
+                "Report written to {} and {}",
+                json_path.display(),
+                txt.display()
+            );
+        }
+    }
     Ok(match app.finished() {
         true => std::process::ExitCode::SUCCESS,
         false => std::process::ExitCode::FAILURE,

@@ -942,6 +942,7 @@ pub fn write_repaired(
     let mut staged = Vec::new();
     let mut encoder = "";
     for (n, &(first, last)) in files.iter().enumerate() {
+        decode::writing(first, n, files.len());
         let track = &job.tracks[first];
         let (start, end) = (bounds[first], bounds[last]);
         // An image's pregap precedes the album's first frame.
