@@ -14,6 +14,13 @@ targets = [
 [advisories]
 version = 2
 yanked = "deny"
+# serde_json 1.0.157 fixes both, but .cargo/config.toml holds back releases
+# for a week. cdverify only parses its own cache file, into a fixed type with
+# no RawValue. Remove these and `cargo update -p serde_json` from 2026-12-14.
+ignore = [
+    { id = "RUSTSEC-2026-0649", reason = "fix not a week old; only the local cache is parsed" },
+    { id = "RUSTSEC-2026-0650", reason = "fix not a week old; only the local cache is parsed" },
+]
 
 [licenses]
 version = 2
