@@ -45,6 +45,10 @@ Releases are built by GitHub Actions when a `v*` tag is pushed
 cargo run --release -- ~/Music
 ```
 
+Several folders can be given at once (`cdverify ~/Music /mnt/share/Music`); one
+run checks them all, sharing its worker threads. Labels in the lists and the
+layout under `--repair` are then relative to the folder they have in common.
+
 Keys: `←/→`, `Tab` or `1`–`5` switch list · `↑/↓` select · `PgUp/PgDn` page through
 albums · `c` copy the album's MusicBrainz URL · `r` repair · `e` export report ·
 `q` or Ctrl+C quit. `Esc` only clears the status message.
@@ -71,7 +75,7 @@ Options:
 - `--ctdb-only`: check against CTDB alone, never asking AccurateRip. Albums matching a CTDB entry are accurate, those that don't are Ripping Errors (with CTDB's repair verdict), and albums CTDB doesn't know are Not Found. CTDB judges whole discs, so there are no per-track results (tracks a repair would change are marked) and no sample slip detection, which needs AccurateRip's per-track offsets. Its results are cached in place of the default mode's.
 - `--repair DIR`: write repaired copies of every repairable album under `DIR` during the scan, mirroring the library's folders (see Repair below). The library itself is never modified. An album checked earlier without `--repair` (and unchanged since) is repaired from the corrections that check worked out, which are kept in the results cache, so it isn't decoded again to work them out. In the default mode, an album found repairable during the same run is usually written from its corrections too, rather than checked a second time. Albums repairable only once a sample slip is realigned are checked again.
 - `--rescan`: re-verify every folder and ignore cached results (the cache is still updated).
-- `--cache PATH`: results cache location (default `~/.cache/cdverify/cache.json`, or `%LOCALAPPDATA%\cdverify\cache.json` on Windows). Each run caches results for both the default (AccurateRip first) and `--ctdb-first` mode (unless `--no-ctdb` is given), so switching modes doesn't re-verify. The AccurateRip and CTDB checks are shared between the two, costing at most one extra decode per album, but every run asks CTDB about each album and computes its parity, and downloads CTDB's repair data (up to a few MB) for albums that differ from a CTDB entry. Use `--no-ctdb` to skip all of that. Entries for folders that are gone from the scanned library are dropped at the end of a complete run.
+- `--cache PATH`: results cache location (default `~/.cache/cdverify/cache.json`, or `%LOCALAPPDATA%\cdverify\cache.json` on Windows). Each run caches results for both the default (AccurateRip first) and `--ctdb-first` mode (unless `--no-ctdb` is given), so switching modes doesn't re-verify. The AccurateRip and CTDB checks are shared between the two, costing at most one extra decode per album, but every run asks CTDB about each album and computes its parity, and downloads CTDB's repair data (up to a few MB) for albums that differ from a CTDB entry. Use `--no-ctdb` to skip all of that. Entries for folders that are gone from the scanned folders are dropped at the end of a complete run.
 
 ## How it works
 

@@ -22,9 +22,9 @@ they don't know.
 
 | `type` | When | Fields |
 |---|---|---|
-| `hello` | First line | `schema`, `version` (cdverify's), `root` (the library folder, canonicalized), `mode` (`ctdb-first`, `ar-first`, `ctdb-only` or `ar-only`), `repair` (the `--repair` folder or `null`) |
+| `hello` | First line | `schema`, `version` (cdverify's), `root` (the library folder, canonicalized; with several, the folder they have in common), `dirs` (the folders given, canonicalized, without repeats and without folders inside another of them), `mode` (`ctdb-first`, `ar-first`, `ctdb-only` or `ar-only`), `repair` (the `--repair` folder or `null`) |
 | `total` | Once the library has been scanned | `folders`: the number of folders to check |
-| `started` | A worker starts checking a folder that isn't in the cache | `worker`, `dir`, `label` (`dir` relative to the library) |
+| `started` | A worker starts checking a folder that isn't in the cache | `worker`, `dir`, `label` (`dir` relative to `root`) |
 | `progress` | While a folder is checked, at most once per percent | `worker`, `dir`, `stage` (see below), `fraction` (0 to 1, for the whole folder) |
 | `track` | While a folder is checked, each time decoding an album reaches a track, and each time writing a repaired copy starts on a file | `worker`, `dir`, `album` (its title), `phase` (`check` or `repair`), `number` (the track number), `index` (1-based) of `tracks`, `pass` (see below) |
 | `album` | For each album found in a folder | `dir`, `from_cache`, `album` (see below), `other_mode` (the same album checked in the other mode, or `null`) |

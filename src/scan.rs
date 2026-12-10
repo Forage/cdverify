@@ -45,14 +45,46 @@ fn is_cue(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("cue"))
 }
 
-/// Returns every folder containing audio files, with its audio and CUE files
-/// sorted by name.
-pub fn find_folders(root: &Path) -> Vec<(PathBuf, Vec<PathBuf>)> {
+/// `dirs` without repeats and without folders inside another of them, which
+/// would be scanned twice.
+pub fn outermost(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for dir in &dirs {
+        if !dirs.iter().any(|d| d != dir && dir.starts_with(d)) && !kept.contains(dir) {
+            kept.push(dir.clone());
+        }
+    }
+    kept
+}
+
+/// The deepest folder that holds all of `dirs` (the folder itself, if
+/// there's one).
+pub fn common_ancestor(dirs: &[PathBuf]) -> PathBuf {
+    let Some((first, rest)) = dirs.split_first() else {
+        return PathBuf::new();
+    };
+    let mut common = first.clone();
+    for dir in rest {
+        while !dir.starts_with(&common) {
+            if !common.pop() {
+                break;
+            }
+        }
+    }
+    common
+}
+
+/// Returns every folder in or below `dirs` containing audio files, with its
+/// audio and CUE files sorted by name.
+pub fn find_folders(dirs: &[PathBuf]) -> Vec<(PathBuf, Vec<PathBuf>)> {
     let mut map: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     // A folder reachable through symlinks under several paths is listed
     // once, under the first path the walk finds.
     let mut seen: std::collections::HashMap<PathBuf, PathBuf> = Default::default();
-    for entry in WalkDir::new(root).follow_links(true).into_iter().flatten() {
+    let entries = dirs
+        .iter()
+        .flat_map(|dir| WalkDir::new(dir).follow_links(true).into_iter().flatten());
+    for entry in entries {
         let path = entry.path();
         if entry.file_type().is_file()
             && (audio_kind(path).is_some() || is_cue(path))
@@ -473,6 +505,30 @@ pub fn group(dir: &Path, tracks: Vec<TrackInfo>) -> Vec<AlbumJob> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn several_folders() {
+        let p = |s: &str| PathBuf::from(s);
+        // Repeats and folders inside another go.
+        assert_eq!(
+            outermost(vec![
+                p("/m/a"),
+                p("/m/b/c"),
+                p("/m/a/d"),
+                p("/m/b"),
+                p("/m/a")
+            ]),
+            [p("/m/a"), p("/m/b")]
+        );
+        assert_eq!(common_ancestor(&[p("/m/a")]), p("/m/a"));
+        assert_eq!(
+            common_ancestor(&[p("/m/a/x"), p("/m/a/y/z"), p("/m/a")]),
+            p("/m/a")
+        );
+        // By component, not by text.
+        assert_eq!(common_ancestor(&[p("/m/abc"), p("/m/abd")]), p("/m"));
+        assert_eq!(common_ancestor(&[p("/m/a"), p("/n/b")]), p("/"));
+    }
 
     #[test]
     fn splits_images() {
