@@ -75,7 +75,7 @@ other one.
 
 That matters most in CTDB-first mode (`--ctdb-first`): an album that matches
 CTDB is accurate without AccurateRip's per-track results, which are in
-`other_mode` (its tracks' `confidence` and `offset`).
+`other_mode` (its tracks' `confidence` and `offset`, and `ar_offset`).
 
 `other_mode` is `null` when the other mode wasn't checked: with `--no-ctdb`
 or `--ctdb-only`, and for a folder whose other result isn't in the cache.
@@ -111,6 +111,8 @@ or `--ctdb-only`, and for a folder whose other result isn't in the cache.
 | `slip` | The sample slip `diagnosis` describes: `first` and `last` (0-based indexes of the affected tracks) and `shift` (samples) |
 | `ctdb_first`, `ctdb_only`, `without_ctdb` | The mode the album was checked in |
 | `offset_range` | `--offset-range` of the check |
+| `ar_offset` | The pressing offset the tracks were judged at against AccurateRip, in samples (0 when no track matches at any offset), or `null` if this result's tracks weren't judged against AccurateRip. In CTDB-first mode, AccurateRip may still have been asked to back up a weak CTDB match (see `reason`); its per-track results are then in `other_mode` |
+| `ctdb_match` | The CTDB entry the rip matches, or that its repair matches: `confidence` (how many submissions the entry has) and `offset` (where the rip lines up with it, in samples). `null` if the rip wasn't checked against CTDB's parity data or matches no entry |
 
 Each entry of `tracks`:
 
@@ -124,5 +126,13 @@ Each entry of `tracks`:
 | `offset` | The pressing offset the track was judged at, in samples |
 | `status` | `Accurate`, `AccurateTag` (from a dBpoweramp `ACCURATERIPRESULT` tag), `AccurateCtdb` (the whole rip matches CTDB), `LowConfidence`, `Mismatch`, `NotInDb`, `Corrupted` or `Unchecked` |
 | `note` | A problem with the track, if any |
+| `ctdb` | What CTDB says about the track, as CUETools shows it per track: `confidence` (how many of the disc's CTDB submissions have this track's audio: the confidence of each entry whose CRC32 for the track matches, at that entry's offset), `total` (all submissions for the disc), counted over the entries of the TOC that settles the check (see `ctdb_toc`; CTDB can know a disc in more than one layout), and for a repairable rip `repaired` (the same once the repair is applied, also before it's written) and `fixed` (samples the repair changes in this track; `repaired` is `null` and `fixed` 0 without a repair). `null` if the album wasn't checked against CTDB's parity data in CTDB-first mode, if no entry of that TOC gives track CRCs, or if the outcome comes from realigning a sample slip (the counts are for the audio as ripped) |
 
-Checksums are unsigned 32-bit numbers. Missing values are `null`.
+Checksums are unsigned 32-bit numbers. Missing values are `null`. Fields
+added after a result was cached are `null` for that result until the album
+is checked again (`--rescan`).
+
+All offsets (`ar_offset`, `ctdb_match.offset`, each track's `offset`) have
+the same sign: positive when the rip's audio is later than the database's,
+as if it had been ripped with that many samples more read offset. A rip that
+matches both databases has the same offset in both.

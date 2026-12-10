@@ -51,6 +51,8 @@ pub enum Event {
         msg: String,
         /// Set once the repair is finished.
         outcome: Option<crate::repair::Outcome>,
+        /// The CTDB entry the repair matches, once finished.
+        entry: Option<crate::repair::CtdbMatch>,
     },
     Done {
         worker: usize,
@@ -194,6 +196,7 @@ impl App {
                 title,
                 msg,
                 outcome,
+                entry,
             } => {
                 if let Some(outcome) = outcome {
                     self.repairing = false;
@@ -202,10 +205,10 @@ impl App {
                         .iter_mut()
                         .find(|a| a.dir == dir && a.title == title)
                     {
-                        apply_repair(a, outcome, msg.clone());
+                        apply_repair(a, outcome, msg.clone(), entry);
                     }
                     let found = self.cache.update_album(&dir, &title, |a| {
-                        apply_repair(a, outcome, msg.clone());
+                        apply_repair(a, outcome, msg.clone(), entry);
                     });
                     if found {
                         self.cache_dirty = true;
@@ -419,7 +422,7 @@ impl App {
         std::thread::spawn(move || {
             // A panic (in probing, decoding, …) must still end the repair,
             // or `r` stays locked out.
-            let (outcome, msg) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut files = paths.clone();
                 files.extend(crate::scan::cue_files_beside(&paths));
                 files.extend(hidden.clone());
@@ -442,6 +445,7 @@ impl App {
                             title: title.clone(),
                             msg,
                             outcome: None,
+                            entry: None,
                         });
                     }
                 };
@@ -461,13 +465,16 @@ impl App {
                 (
                     crate::repair::Outcome::Failed,
                     "Repair check failed: internal error".into(),
+                    None,
                 )
             });
+            let (outcome, msg, entry) = checked;
             let _ = tx.send(Event::Repair {
                 dir,
                 title,
                 msg,
                 outcome: Some(outcome),
+                entry,
             });
         });
     }
@@ -555,7 +562,12 @@ fn base64(bytes: &[u8]) -> String {
 
 /// Records a CTDB repair attempt's outcome in an album's result, replacing
 /// the note of an earlier check in its reason.
-fn apply_repair(a: &mut AlbumResult, outcome: crate::repair::Outcome, msg: String) {
+fn apply_repair(
+    a: &mut AlbumResult,
+    outcome: crate::repair::Outcome,
+    msg: String,
+    entry: Option<crate::repair::CtdbMatch>,
+) {
     let note = outcome.verdict_note();
     match a.repair_outcome.map(|o| o.verdict_note()) {
         Some(old) if a.reason.contains(old) => a.reason = a.reason.replacen(old, note, 1),
@@ -564,6 +576,11 @@ fn apply_repair(a: &mut AlbumResult, outcome: crate::repair::Outcome, msg: Strin
     }
     if let Some(recheck) = outcome.recheck() {
         a.recheck = recheck;
+    }
+    // A repair that couldn't be tried (a failed download, say) leaves the
+    // entry the check matched.
+    if outcome != crate::repair::Outcome::Failed {
+        a.ctdb_match = entry;
     }
     a.repair_outcome = Some(outcome);
     a.repair = Some(msg);

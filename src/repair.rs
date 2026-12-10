@@ -4,12 +4,16 @@
 //! Repairing rips with CTDB parity data.
 //!
 //! 1. Decode the album once, computing CTDB parity (see [`parity`]) and the
-//!    CRC32 of every prefix near the edges of CTDB's CRC window.
+//!    CRC32 of every prefix near the edges of CTDB's CRC window and the
+//!    tracks' starts.
 //! 2. For each CTDB entry for the disc: find our offset from its syndrome.
 //!    An exact match whose CRC32 agrees means the rip is already correct.
 //! 3. Otherwise download the entry's parity file, work out the corrections
 //!    and accept them only if the corrected CRC32 equals the entry's.
 //! 4. Write corrected copies of the affected tracks to the output folder.
+//!
+//! Each track is also compared with the entries' track CRCs, so that what
+//! CTDB says about it (as ripped, and once repaired) can be shown per track.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,6 +50,23 @@ impl CtdbMatch {
     }
 }
 use crate::slip::{Realign, Slip};
+
+/// What CTDB says about one track: how many of the disc's submissions have
+/// the same audio for it (summed over the entries whose CRC32 for the track
+/// matches the rip's, each at its own offset), and how many there are in
+/// all; with a repair, the same once it's applied, and how many samples it
+/// changes in the track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct CtdbTrack {
+    pub confidence: u32,
+    pub total: u32,
+    pub repaired: Option<u32>,
+    pub fixed: usize,
+}
+
+/// What checking a rip against CTDB's parity data found: the outcome, a
+/// description for people, and the entry matched, if any.
+pub type Checked = (Outcome, String, Option<CtdbMatch>);
 
 /// What one CTDB entry says about the rip.
 #[derive(Debug, Clone, Serialize)]
@@ -146,9 +167,76 @@ pub struct Analysis {
     /// confident entry can be repaired to: they may be this rip's own
     /// submission (see [`Analysis::distrust_below`]).
     distrust_below: u32,
+    /// The entries that give track CRCs, for [`Analysis::tracks`].
+    track_matches: Vec<TrackMatches>,
+    /// Each TOC's total confidence, over all its entries.
+    toc_totals: Vec<(String, u32)>,
+    /// The TOCs some entry of which gives track CRCs (lined up with the
+    /// rip or not).
+    track_crc_tocs: Vec<String>,
+}
+
+/// Which tracks of the rip a CTDB entry's track CRCs match.
+#[derive(Debug, Clone)]
+struct TrackMatches {
+    toc: String,
+    confidence: u32,
+    /// Per track: as ripped, and once the planned repair is made.
+    ripped: Vec<bool>,
+    repaired: Option<Vec<bool>>,
 }
 
 impl Analysis {
+    /// Per track (empty if no entry gives track CRCs): the confidence of
+    /// the entries whose CRC32 for it matches, as ripped and once repaired,
+    /// out of the total, as CUETools shows them. Counted over the entries of
+    /// the TOC that settles the check (see [`Analysis::toc`]), or of the one
+    /// with the most confidence; once repaired only if the repair is made.
+    pub fn tracks(&self) -> Vec<CtdbTrack> {
+        let Some(toc) = self.toc().map(String::from).or_else(|| {
+            self.toc_totals
+                .iter()
+                .max_by_key(|t| t.1)
+                .map(|t| t.0.clone())
+        }) else {
+            return Vec::new();
+        };
+        // Another layout's track CRCs say nothing about this one's.
+        if !self.track_crc_tocs.contains(&toc) {
+            return Vec::new();
+        }
+        let n = self.bounds.len() - 1;
+        // None of them may line up with the rip: then no track matches.
+        let mine: Vec<&TrackMatches> = self.track_matches.iter().filter(|m| m.toc == toc).collect();
+        let total = self
+            .toc_totals
+            .iter()
+            .find(|t| t.0 == toc)
+            .map_or(0, |t| t.1);
+        let fixes = self
+            .plan
+            .as_ref()
+            .filter(|_| self.repairable())
+            .map(|p| &p.2[..]);
+        let sum = |pick: &dyn Fn(&TrackMatches) -> bool| -> u32 {
+            mine.iter().filter(|m| pick(m)).map(|m| m.confidence).sum()
+        };
+        (0..n)
+            .map(|k| CtdbTrack {
+                confidence: sum(&|m| m.ripped[k]),
+                total,
+                repaired: fixes.map(|_| sum(&|m| m.repaired.as_ref().is_some_and(|r| r[k]))),
+                fixed: fixes.map_or(0, |f| {
+                    f.iter()
+                        .filter(|x| {
+                            (self.bounds[k]..self.bounds[k + 1]).contains(&(x.word as u64 / 2))
+                        })
+                        .count()
+                }),
+            })
+            .collect()
+    }
+
     pub fn summary(&self) -> String {
         if let Some((confidence, offset)) = self.verified() {
             let offset = CtdbMatch::new(confidence, offset).offset;
@@ -298,6 +386,13 @@ impl Analysis {
             .unwrap_or_default()
     }
 
+    /// The entry the rip matches exactly, or else the one its most confident
+    /// repair matches.
+    pub fn entry(&self) -> Option<CtdbMatch> {
+        self.fix_plan()
+            .map(|(conf, offset, _)| CtdbMatch::new(conf, offset))
+    }
+
     pub fn repairable(&self) -> bool {
         self.verified().is_none() && self.plan.is_some()
     }
@@ -371,9 +466,10 @@ impl TrackCrcs {
     }
 }
 
-/// CRC32 (IEEE) of every frame prefix `[0, p)` for `p` in `[start, start + len)`.
+/// CRC32 (IEEE) of every frame prefix `[0, p)` for `p` in `[start, end)`.
 struct PrefixCrcs {
     start: u64,
+    end: u64,
     crcs: Vec<u32>,
 }
 
@@ -394,15 +490,16 @@ pub fn analyze(
 }
 
 /// One decode's worth of CTDB checking: parity, plus prefix CRCs around both
-/// ends of the CRC window for every offset the syndrome search can find
-/// (|offset| < stride / 2). Fed by [`analyze`], or by AccurateRip's decode
-/// so that one decode serves both checks.
+/// ends of the CRC window and the tracks' starts, for every offset the
+/// syndrome search can find (|offset| < stride / 2). Fed by [`analyze`], or
+/// by AccurateRip's decode so that one decode serves both checks.
 pub struct Pass {
     entries: Vec<CtdbEntry>,
     stride_frames: usize,
     geo: Geometry,
-    reach: u64,
-    windows: [PrefixCrcs; 2],
+    windows: Vec<PrefixCrcs>,
+    /// The first window that doesn't end before the current frame.
+    next_window: usize,
     enc: ParityEncoder,
     crc: Crc32,
     pos: u64,
@@ -443,22 +540,29 @@ impl Pass {
         let geo = Geometry::new(samples, stride_frames * 2);
         let reach = stride_frames as u64;
         let (a0, b0) = parity::crc_window(geo, 0);
-        let windows = [
-            PrefixCrcs {
-                start: a0.saturating_sub(reach),
-                crcs: Vec::new(),
-            },
-            PrefixCrcs {
-                start: b0.saturating_sub(reach),
-                crcs: Vec::new(),
-            },
-        ];
+        // Sorted and merged where they overlap (short tracks), so that one
+        // frame needs one comparison.
+        let mut centres = vec![a0, b0];
+        centres.extend(bounds.iter().skip(1).take(bounds.len().saturating_sub(2)));
+        centres.sort_unstable();
+        let mut windows: Vec<PrefixCrcs> = Vec::new();
+        for c in centres {
+            let (start, end) = (c.saturating_sub(reach), c + reach + 1);
+            match windows.last_mut() {
+                Some(w) if start <= w.end => w.end = w.end.max(end),
+                _ => windows.push(PrefixCrcs {
+                    start,
+                    end,
+                    crcs: Vec::new(),
+                }),
+            }
+        }
         Pass {
             entries,
             stride_frames,
             geo,
-            reach,
             windows,
+            next_window: 0,
             enc: ParityEncoder::new(geo),
             crc: Crc32::new(),
             pos: 0,
@@ -489,11 +593,17 @@ impl Pass {
 
     /// Records the CRC of the prefix ending here if a window wants it.
     fn mark(&mut self) {
-        let span = 2 * self.reach + 1;
-        for w in self.windows.iter_mut() {
-            if self.pos >= w.start && self.pos < w.start + span {
-                w.crcs.push(self.crc.value());
-            }
+        while self
+            .windows
+            .get(self.next_window)
+            .is_some_and(|w| self.pos >= w.end)
+        {
+            self.next_window += 1;
+        }
+        if let Some(w) = self.windows.get_mut(self.next_window)
+            && self.pos >= w.start
+        {
+            w.crcs.push(self.crc.value());
         }
     }
 
@@ -540,18 +650,37 @@ impl Pass {
                     .and_then(|i| w.crcs.get(i as usize).copied())
             })
         };
-        // CRC32 of our rip over CTDB's window at `offset`, after `fixes`.
-        let window_crc = |offset: i64, fixes: &[Fix]| -> Option<u32> {
-            let (a, b) = parity::crc_window(geo, offset);
-            // An album shorter than the window has nothing to check.
+        // CRC32 of our rip's frames `[a, b)`, after those of `fixes` that
+        // fall inside.
+        let range_crc = |a: u64, b: u64, fixes: &[Fix]| -> Option<u32> {
             let len = b.checked_sub(a)?;
             let mut c = prefix(b)? ^ crc32_shift(prefix(a)?, len * 4);
-            for f in fixes {
+            for f in fixes
+                .iter()
+                .filter(|f| (a..b).contains(&(f.word as u64 / 2)))
+            {
                 let end = (f.word as u64 + 1) * 2;
                 let raw = crc32_raw(0, &f.diff.to_le_bytes());
                 c ^= crc32_shift(raw, (b * 4).checked_sub(end)?);
             }
             Some(c)
+        };
+        // CRC32 of our rip over CTDB's window at `offset`, after `fixes`.
+        // An album shorter than the window has nothing to check.
+        let window_crc = |offset: i64, fixes: &[Fix]| -> Option<u32> {
+            let (a, b) = parity::crc_window(geo, offset);
+            range_crc(a, b, fixes)
+        };
+        // The same for track `k` (from 0): the window cut at the tracks'
+        // starts, which lie `offset` frames earlier in our rip.
+        let track_crc = |k: usize, offset: i64, fixes: &[Fix]| -> Option<u32> {
+            let (a, b) = parity::crc_window(geo, offset);
+            // An album shorter than the window has none (and clamp panics).
+            if a > b {
+                return None;
+            }
+            let at = |p: u64| (p as i64 - offset).clamp(a as i64, b as i64) as u64;
+            range_crc(at(bounds[k]), at(bounds[k + 1]), fixes)
         };
 
         // An entry's status, where it lines up with the rip, and its repair.
@@ -693,6 +822,51 @@ impl Pass {
             }
         }
         // An exact match rules the plan out: see `Analysis::verified`.
+        // Which tracks each entry's track CRCs match (see `Analysis::tracks`).
+        let n = bounds.len() - 1;
+        let fixes = plan.as_ref().map(|p| &p.2[..]);
+        // The rip's track CRCs at an offset, ripped and repaired, worked out
+        // once per offset: the entries of one pressing share it, and with a
+        // repair each CRC costs a shift per fixed sample.
+        type TrackCrcs = Vec<Option<u32>>;
+        let mut at_offset: std::collections::HashMap<i64, (TrackCrcs, Option<TrackCrcs>)> =
+            std::collections::HashMap::new();
+        let matching = |ours: &[Option<u32>], crcs: &[u32]| -> Vec<bool> {
+            ours.iter().zip(crcs).map(|(a, b)| *a == Some(*b)).collect()
+        };
+        let track_matches: Vec<TrackMatches> = entries
+            .iter()
+            .zip(&offsets)
+            .filter_map(|(e, o)| Some((e, (*o)?, e.track_crcs.as_ref()?)))
+            .filter(|(_, _, crcs)| crcs.len() == n)
+            .map(|(e, o, crcs)| {
+                let (ripped, repaired) = at_offset.entry(o).or_insert_with(|| {
+                    let crcs = |f: &[Fix]| (0..n).map(|k| track_crc(k, o, f)).collect();
+                    (crcs(&[]), fixes.map(crcs))
+                });
+                TrackMatches {
+                    toc: e.toc.clone(),
+                    confidence: e.confidence,
+                    ripped: matching(ripped, crcs),
+                    repaired: repaired.as_deref().map(|r| matching(r, crcs)),
+                }
+            })
+            .collect();
+        let mut track_crc_tocs: Vec<String> = Vec::new();
+        for e in &entries {
+            if e.track_crcs.as_ref().is_some_and(|t| t.len() == n)
+                && !track_crc_tocs.contains(&e.toc)
+            {
+                track_crc_tocs.push(e.toc.clone());
+            }
+        }
+        let mut toc_totals: Vec<(String, u32)> = Vec::new();
+        for e in &entries {
+            match toc_totals.iter_mut().find(|t| t.0 == e.toc) {
+                Some(t) => t.1 += e.confidence,
+                None => toc_totals.push((e.toc.clone(), e.confidence)),
+            }
+        }
         Ok(Analysis {
             statuses,
             entry_tocs,
@@ -702,6 +876,9 @@ impl Pass {
             bounds,
             bound_crcs,
             distrust_below: 0,
+            track_matches,
+            toc_totals,
+            track_crc_tocs,
         })
     }
 }
@@ -778,7 +955,7 @@ pub fn run(
     distrust_below: u32,
     mismatched: &[(usize, i64)],
     progress: &mut dyn FnMut(f32),
-) -> (Outcome, String) {
+) -> Checked {
     let first = match slip {
         Some(slip) => crate::slip::run(job, toc, db, slip, dest, progress),
         None => match analyze(
@@ -818,19 +995,19 @@ pub fn run(
 /// slip), retried with its mismatched tracks realigned one by one, if
 /// AccurateRip suggests how.
 pub fn with_realign(
-    first: (Outcome, String),
+    first: Checked,
     job: &AlbumJob,
     toc: &str,
     db: &Db,
     realign: Option<&Realign>,
     dest: Option<&Path>,
     progress: &mut dyn FnMut(f32),
-) -> (Outcome, String) {
+) -> Checked {
     let Some(plan) = realign.filter(|_| first.0 == Outcome::NotRepairable) else {
         return first;
     };
     match crate::slip::realign(job, toc, db, plan, dest, progress) {
-        (Outcome::Failed, _) => first,
+        (Outcome::Failed, ..) => first,
         second => second,
     }
 }
@@ -845,8 +1022,8 @@ fn join_numbers(tracks: &[u32]) -> String {
 }
 
 /// The outcome of an [`analyze`] that failed.
-pub fn failed(e: &anyhow::Error) -> (Outcome, String) {
-    (Outcome::Failed, format!("Repair check failed: {e:#}"))
+pub fn failed(e: &anyhow::Error) -> Checked {
+    (Outcome::Failed, format!("Repair check failed: {e:#}"), None)
 }
 
 /// The second half of [`run`]: writes repaired copies to `dest` if possible.
@@ -858,7 +1035,7 @@ pub fn finish(
     analysis: &Analysis,
     dest: Option<&Path>,
     mismatched: &[(usize, i64)],
-) -> (Outcome, String) {
+) -> Checked {
     let blind = analysis.blind_tracks(mismatched);
     if let (Some((conf, offset)), Some((a, b)), false) = (
         analysis.verified(),
@@ -866,23 +1043,26 @@ pub fn finish(
         blind.is_empty(),
     ) {
         let total = analysis.bounds.last().copied().unwrap_or(0);
-        let offset = CtdbMatch::new(conf, offset).offset;
+        let entry = CtdbMatch::new(conf, offset);
         return (
             Outcome::Blind,
             format!(
-                "Matches CTDB exactly (confidence {conf}, offset {offset:+}), but CTDB's \
+                "Matches CTDB exactly (confidence {conf}, offset {:+}), but CTDB's \
                  checksum leaves out the first {a} and last {} frames of the disc, where \
                  AccurateRip still checks some: CTDB can't confirm track{} {}, where AccurateRip \
                  finds errors, or repair {}",
+                entry.offset,
                 total.saturating_sub(b),
                 if blind.len() == 1 { "" } else { "s" },
                 join_numbers(&blind),
                 if blind.len() == 1 { "it" } else { "them" },
             ),
+            Some(entry),
         );
     }
     let summary = analysis.summary();
-    match (dest, analysis.outcome()) {
+    let entry = analysis.entry();
+    let (outcome, msg) = match (dest, analysis.outcome()) {
         (Some(dest), Outcome::Repairable) => {
             match write_repaired(job, analysis, dest, &mut |_| {}) {
                 Ok((files, encoder)) => (
@@ -905,7 +1085,8 @@ pub fn finish(
             format!("{summary}; press r to write a repaired copy"),
         ),
         (_, outcome) => (outcome, summary),
-    }
+    };
+    (outcome, msg, entry)
 }
 
 /// Where repaired copies of an album in `dir` go: `out` mirrors the library.
@@ -1200,7 +1381,42 @@ mod tests {
             bound_crcs: Vec::new(),
             distrust_below: 0,
             plan_index: None,
+            track_matches: Vec::new(),
+            toc_totals: Vec::new(),
+            track_crc_tocs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn track_counts_need_track_crcs_in_the_layout_that_settles_the_check() {
+        // Settled by an entry under "0:100:200"; only the other layout's
+        // entry gives track CRCs.
+        let analysis = Analysis {
+            entry_tocs: vec!["0:100:200".into()],
+            toc_totals: vec![("0:100:200".into(), 10), ("0:100:-300:400".into(), 5)],
+            track_matches: vec![TrackMatches {
+                toc: "0:100:-300:400".into(),
+                confidence: 5,
+                ripped: vec![true, true],
+                repaired: None,
+            }],
+            track_crc_tocs: vec!["0:100:-300:400".into()],
+            ..verified(&[0, 100, 200], (0, 200))
+        };
+        assert_eq!(analysis.toc(), Some("0:100:200"));
+        // Unknown, not "no submission has this audio".
+        assert!(analysis.tracks().is_empty());
+        // With track CRCs of its own that don't line up, nothing matches.
+        let analysis = Analysis {
+            track_crc_tocs: vec!["0:100:200".into()],
+            ..analysis
+        };
+        let counts: Vec<_> = analysis
+            .tracks()
+            .iter()
+            .map(|t| (t.confidence, t.total))
+            .collect();
+        assert_eq!(counts, [(0, 10), (0, 10)]);
     }
 
     #[test]
@@ -1230,6 +1446,9 @@ mod tests {
             bounds: vec![0, 100].into(),
             bound_crcs: Vec::new(),
             distrust_below: 0,
+            track_matches: Vec::new(),
+            toc_totals: Vec::new(),
+            track_crc_tocs: Vec::new(),
         };
         assert_eq!(analysis.toc(), Some("0:100:200"));
         assert!(

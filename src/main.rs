@@ -232,6 +232,7 @@ fn without_repair(album: &verify::AlbumResult, min_confidence: u32) -> verify::A
         }
     }
     album.repair = None;
+    album.ctdb_match = None;
     // Whatever is built on it is checked against CTDB this run.
     album.cached = false;
     album
@@ -252,7 +253,7 @@ fn maybe_repair(
     db: &Db,
     ro: &RepairOptions,
     write: bool,
-    known: Option<(repair::Outcome, String)>,
+    known: Option<repair::Checked>,
     progress: verify::Progress<'_>,
 ) {
     // Already checked against CTDB (CTDB first).
@@ -268,7 +269,7 @@ fn maybe_repair(
             .as_ref()
             .filter(|_| write)
             .map(|o| repair::destination(o, root, &job.dir));
-        let (outcome, msg) = known.unwrap_or_else(|| {
+        let (outcome, msg, entry) = known.unwrap_or_else(|| {
             let distrust = match album.verdict {
                 verify::Verdict::RipErrors => ro.weak_below,
                 _ => 0,
@@ -296,6 +297,7 @@ fn maybe_repair(
         }
         album.repair_outcome = Some(outcome);
         album.repair = Some(msg);
+        album.ctdb_match = entry;
     }
 }
 
@@ -431,7 +433,7 @@ fn check_both(
     let write = !opts.ctdb_first;
     let known = checked
         .filter(|_| inverted.ctdb_toc == normal.ctdb_toc)
-        .filter(|(o, _)| !(write && ro.out.is_some() && *o == repair::Outcome::Repairable));
+        .filter(|(o, ..)| !(write && ro.out.is_some() && *o == repair::Outcome::Repairable));
     maybe_repair(&mut normal, job, root, db, ro, write, known, progress);
     (normal, inverted)
 }
