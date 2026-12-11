@@ -710,7 +710,10 @@ pub fn find_offset(enc: &ParityEncoder, db_syn: &[u16]) -> Option<(i64, bool)> {
     let mut best: Option<(i64, usize)> = None;
     let mut sigma = vec![0u32; npar / 2 + 2];
     let mut errpos = vec![0u32; npar];
-    for offset in (1 - half)..half {
+    // Nearest 0 first: an exact match, usually at a small offset, ends the
+    // search before the far offsets' error locators are worked out.
+    let offsets = (0..half).flat_map(|o| [o, -o]).skip(1);
+    for offset in offsets {
         let ours = enc.syndrome(npar, 1, -offset);
         let syn: Vec<u32> = ours
             .iter()
