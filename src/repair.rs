@@ -615,12 +615,32 @@ impl Pass {
     /// Feeds the album's next frames, in order from its first.
     pub fn push(&mut self, frames: &[u32]) {
         self.enc.push(frames);
-        for &f in frames {
+        let mut rest = frames;
+        while !rest.is_empty() {
             self.mark();
             self.mark_bound();
-            self.crc.update_frame(f);
-            self.pos += 1;
+            // Up to where the next CRC is recorded, the frames go in a run.
+            let n = self.unmarked().min(rest.len() as u64) as usize;
+            let (run, after) = rest.split_at(n);
+            self.crc.update_frames(run);
+            self.pos += n as u64;
+            rest = after;
         }
+    }
+
+    /// Frames from here before [`Self::mark`] or [`Self::mark_bound`] next
+    /// records a CRC (at least 1). Only valid right after both ran.
+    fn unmarked(&self) -> u64 {
+        let window =
+            self.windows
+                .get(self.next_window)
+                .map_or(u64::MAX, |w| match self.pos >= w.start {
+                    true => 1,
+                    false => w.start - self.pos,
+                });
+        let bound = (self.bounds.get(self.bound_crcs.len()))
+            .map_or(u64::MAX, |&b| b.saturating_sub(self.pos));
+        window.min(bound).max(1)
     }
 
     /// Records the CRC of the prefix ending here if a window wants it.
@@ -1293,15 +1313,15 @@ pub fn file_ranges(job: &AlbumJob, tracks: impl IntoIterator<Item = usize>) -> V
 /// IEEE CRC32, as used by CTDB.
 struct Crc32 {
     reg: u32,
-    tables: &'static [[u32; 256]; 4],
+    tables: &'static [[u32; 256]; 8],
 }
 
-/// Slice-by-4 tables: `[n][b]` is byte `b`'s CRC followed by `n` zero bytes.
+/// Slice-by-8 tables: `[n][b]` is byte `b`'s CRC followed by `n` zero bytes.
 /// `[0]` is the usual byte-at-a-time table.
-fn crc_tables() -> &'static [[u32; 256]; 4] {
-    static T: std::sync::OnceLock<[[u32; 256]; 4]> = std::sync::OnceLock::new();
+fn crc_tables() -> &'static [[u32; 256]; 8] {
+    static T: std::sync::OnceLock<[[u32; 256]; 8]> = std::sync::OnceLock::new();
     T.get_or_init(|| {
-        let mut t = [[0u32; 256]; 4];
+        let mut t = [[0u32; 256]; 8];
         for (i, v) in t[0].iter_mut().enumerate() {
             let mut c = i as u32;
             for _ in 0..8 {
@@ -1313,7 +1333,7 @@ fn crc_tables() -> &'static [[u32; 256]; 4] {
             }
             *v = c;
         }
-        for n in 1..4 {
+        for n in 1..8 {
             for i in 0..256 {
                 let prev = t[n - 1][i];
                 t[n][i] = t[0][(prev & 0xff) as usize] ^ (prev >> 8);
@@ -1348,6 +1368,26 @@ impl Crc32 {
             ^ t[2][((r >> 8) & 0xff) as usize]
             ^ t[1][((r >> 16) & 0xff) as usize]
             ^ t[0][(r >> 24) as usize];
+    }
+
+    /// Adds frames' bytes, two frames (8 bytes) per step.
+    fn update_frames(&mut self, frames: &[u32]) {
+        let t = self.tables;
+        let (pairs, rest) = frames.as_chunks::<2>();
+        for &[a, b] in pairs {
+            let r = self.reg ^ a;
+            self.reg = t[7][(r & 0xff) as usize]
+                ^ t[6][((r >> 8) & 0xff) as usize]
+                ^ t[5][((r >> 16) & 0xff) as usize]
+                ^ t[4][(r >> 24) as usize]
+                ^ t[3][(b & 0xff) as usize]
+                ^ t[2][((b >> 8) & 0xff) as usize]
+                ^ t[1][((b >> 16) & 0xff) as usize]
+                ^ t[0][(b >> 24) as usize];
+        }
+        for &f in rest {
+            self.update_frame(f);
+        }
     }
 
     fn value(&self) -> u32 {
@@ -1579,6 +1619,20 @@ mod tests {
         let mut c = Crc32::new();
         c.update(bytes);
         c.value()
+    }
+
+    #[test]
+    fn crc_by_frames_matches_by_bytes() {
+        let frames: Vec<u32> = (0..37u32)
+            .map(|i| i.wrapping_mul(0x9e37_79b9) ^ 0x5bd1_e995)
+            .collect();
+        for len in [0, 1, 2, 3, 36, 37] {
+            let bytes: Vec<u8> = frames[..len].iter().flat_map(|f| f.to_le_bytes()).collect();
+            let mut c = Crc32::new();
+            c.update_frames(&frames[..len]);
+            assert_eq!(c.value(), crc(&bytes), "{len} frames");
+        }
+        assert_eq!(crc(b"123456789"), 0xcbf4_3926);
     }
 
     /// A 16-bit stereo 44.1 kHz WAV file of `pcm`.
