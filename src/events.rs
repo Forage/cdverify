@@ -4,7 +4,7 @@
 //! programs that run cdverify. The format is described in JSON.md.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
@@ -72,12 +72,13 @@ fn path(p: &Path) -> String {
 }
 
 /// The first line of every run.
-pub fn hello(root: &Path, mode: &str, repair: Option<&Path>) -> Value {
+pub fn hello(root: &Path, dirs: &[PathBuf], mode: &str, repair: Option<&Path>) -> Value {
     json!({
         "type": "hello",
         "schema": SCHEMA,
         "version": env!("CARGO_PKG_VERSION"),
         "root": path(root),
+        "dirs": dirs.iter().map(|d| path(d)).collect::<Vec<_>>(),
         "mode": mode,
         "repair": repair.map(path),
     })

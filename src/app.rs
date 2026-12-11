@@ -119,9 +119,9 @@ pub struct App {
     /// The databases checked against, in order, for the progress panel.
     pub sources: &'static str,
     repairing: bool,
-    /// The scanned library, and its folders seen so far: once all are in,
-    /// cache entries for folders no longer there are dropped.
-    pub root: Option<PathBuf>,
+    /// The scanned folders, and the folders seen in them so far: once all
+    /// are in, cache entries for folders no longer there are dropped.
+    pub dirs: Vec<PathBuf>,
     seen: std::collections::HashSet<PathBuf>,
 }
 
@@ -146,7 +146,7 @@ impl App {
             repairer: None,
             sources: "AccurateRip",
             repairing: false,
-            root: None,
+            dirs: Vec::new(),
             seen: Default::default(),
         }
     }
@@ -238,10 +238,10 @@ impl App {
                     self.cache_dirty = true;
                 }
                 if self.finished() {
-                    if let Some(root) = &self.root
-                        && self.cache.prune(root, &self.seen)
-                    {
-                        self.cache_dirty = true;
+                    for dir in &self.dirs {
+                        if self.cache.prune(dir, &self.seen) {
+                            self.cache_dirty = true;
+                        }
                     }
                     let _ = self.save_cache();
                 }

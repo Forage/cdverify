@@ -40,8 +40,9 @@ use verify::Options;
 #[derive(Parser, Debug)]
 #[command(version)]
 struct Cli {
-    /// Library folder to scan.
-    dir: PathBuf,
+    /// Library folders to scan.
+    #[arg(required = true, value_name = "DIR")]
+    dirs: Vec<PathBuf>,
     /// Minimum AccurateRip confidence for a track to count as accurate.
     /// Use 2 if you have submitted your own rips to AccurateRip.
     #[arg(long, default_value_t = 1)]
@@ -108,8 +109,8 @@ struct Cli {
 fn main() -> Result<std::process::ExitCode> {
     let mut cli = Cli::parse();
     cli.headless |= cli.json;
-    if !cli.dir.is_dir() {
-        anyhow::bail!("{} is not a folder", cli.dir.display());
+    if let Some(dir) = cli.dirs.iter().find(|d| !d.is_dir()) {
+        anyhow::bail!("{} is not a folder", dir.display());
     }
     // Before the scan, not after it.
     report::summary_path(&cli.report)?;
@@ -139,8 +140,15 @@ fn main() -> Result<std::process::ExitCode> {
     };
     let (tx, rx) = mpsc::channel();
     // Canonicalize so cache keys don't depend on how the path was typed.
-    let root = std::fs::canonicalize(&cli.dir)
-        .with_context(|| format!("can't open {}", cli.dir.display()))?;
+    let dirs = cli
+        .dirs
+        .iter()
+        .map(|d| std::fs::canonicalize(d).with_context(|| format!("can't open {}", d.display())))
+        .collect::<Result<Vec<_>>>()?;
+    let dirs = scan::outermost(dirs);
+    // Labels and the layout of repaired copies are relative to this: the
+    // folder itself, or the one several have in common.
+    let root = scan::common_ancestor(&dirs);
     let db = Arc::new(Db::new());
     // Headless mode has no `r` key, and the repairer's sender would keep the
     // channel open after the workers are gone.
@@ -156,6 +164,7 @@ fn main() -> Result<std::process::ExitCode> {
     // --ctdb-only answers a question of its own.
     let both = !cli.no_ctdb && !cli.ctdb_only;
     start(
+        dirs.clone(),
         root.clone(),
         threads,
         opts,
@@ -182,9 +191,9 @@ fn main() -> Result<std::process::ExitCode> {
             (_, _, true) => "ctdb-first",
             (_, _, false) => "ar-first",
         };
-        events::emit(events::hello(&root, mode, cli.repair.as_deref()));
+        events::emit(events::hello(&root, &dirs, mode, cli.repair.as_deref()));
     }
-    app.root = Some(root);
+    app.dirs = dirs;
     if cli.headless {
         run_headless(&mut app, rx, cli.json.then(events::Emitter::default))
     } else {
@@ -492,6 +501,7 @@ fn plan_for(inverted: &verify::AlbumResult) -> Option<(&str, &repair::RepairPlan
     reason = "worker plumbing, called from one place"
 )]
 fn start(
+    dirs: Vec<PathBuf>,
     root: PathBuf,
     threads: usize,
     opts: Options,
@@ -503,7 +513,7 @@ fn start(
     json: bool,
 ) {
     thread::spawn(move || {
-        let folders = scan::find_folders(&root);
+        let folders = scan::find_folders(&dirs);
         let _ = tx.send(Event::Total(folders.len()));
         let queue = Arc::new(Mutex::new(VecDeque::from(folders)));
         for worker in 0..threads {
