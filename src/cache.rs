@@ -15,6 +15,7 @@ use std::time::UNIX_EPOCH;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::repair::RepairPlan;
 use crate::verify::AlbumResult;
 
 const VERSION: u32 = 2;
@@ -31,6 +32,55 @@ pub struct FileStamp {
 pub struct Entry {
     pub files: Vec<FileStamp>,
     pub albums: Vec<AlbumResult>,
+    /// The repair plans of repairable albums, by title, which results don't
+    /// carry when serialized (see `AlbumResult::repair_plan`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plans: Vec<(String, RepairPlan)>,
+}
+
+impl Entry {
+    fn new(files: Vec<FileStamp>, albums: &[AlbumResult]) -> Entry {
+        let mut entry = Entry {
+            files,
+            albums: Vec::new(),
+            plans: Vec::new(),
+        };
+        for a in albums {
+            entry.store(a.clone());
+        }
+        entry
+    }
+
+    /// Keeps `album`, its repair plan beside it.
+    fn store(&mut self, mut album: AlbumResult) {
+        self.plans.retain(|(title, _)| *title != album.title);
+        if let Some(plan) = album.repair_plan.take() {
+            self.plans.push((album.title.clone(), plan));
+        }
+        match self.albums.iter_mut().find(|a| a.title == album.title) {
+            Some(a) => *a = album,
+            None => self.albums.push(album),
+        }
+    }
+
+    /// The album titled `title`, with its repair plan.
+    fn album(&self, title: &str) -> Option<AlbumResult> {
+        let mut album = self.albums.iter().find(|a| a.title == title)?.clone();
+        album.repair_plan = self
+            .plans
+            .iter()
+            .find(|(t, _)| t == title)
+            .map(|(_, p)| p.clone());
+        Some(album)
+    }
+
+    /// The albums with their repair plans.
+    fn albums(&self) -> Vec<AlbumResult> {
+        self.albums
+            .iter()
+            .filter_map(|a| self.album(&a.title))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -213,12 +263,14 @@ impl Cache {
         let Some(e) = entries.get_mut(dir) else {
             return false;
         };
-        let Some(a) = e.albums.iter_mut().find(|a| a.title == title) else {
+        let Some(mut a) = e.album(title) else {
             return false;
         };
-        f(a);
+        f(&mut a);
         if a.recheck {
             entries.remove(dir);
+        } else {
+            e.store(a);
         }
         touched.insert(dir.to_path_buf());
         true
@@ -255,7 +307,7 @@ fn get(
 ) -> Option<Vec<AlbumResult>> {
     let e = entries.get(dir)?;
     (e.files == files).then(|| {
-        let mut albums = e.albums.clone();
+        let mut albums = e.albums();
         for a in &mut albums {
             a.cached = true;
         }
@@ -273,13 +325,7 @@ fn update(
     touched.insert(dir.clone());
     match files {
         Some(files) if !albums.iter().any(|a| a.recheck) => {
-            entries.insert(
-                dir,
-                Entry {
-                    files,
-                    albums: albums.to_vec(),
-                },
-            );
+            entries.insert(dir, Entry::new(files, albums));
         }
         _ => {
             entries.remove(&dir);
@@ -332,6 +378,7 @@ mod tests {
             ctdb_edges: true,
             ar_offset: None,
             ctdb_match: None,
+            repair_plan: None,
         }
     }
 
@@ -342,6 +389,27 @@ mod tests {
             mtime_s: 1,
             mtime_ns: 2,
         }
+    }
+
+    #[test]
+    fn repair_plans_are_kept_beside_the_results() {
+        let plan = RepairPlan {
+            confidence: 2,
+            offset: -18,
+            fixes: Vec::new(),
+            bound_crcs: vec![1, 2],
+        };
+        let mut a = album(false);
+        a.repair_plan = Some(plan.clone());
+        // A result never shows its plan (reports, --json).
+        let shown = serde_json::to_value(&a).unwrap();
+        assert!(shown.get("repair_plan").is_none());
+        // The cache keeps it, through a write and a read.
+        let entry = Entry::new(vec![stamp(1)], &[a]);
+        let json = serde_json::to_string(&entry).unwrap();
+        let back: Entry = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.albums()[0].repair_plan, Some(plan));
+        assert!(back.albums[0].repair_plan.is_none());
     }
 
     #[test]

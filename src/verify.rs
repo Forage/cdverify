@@ -224,6 +224,12 @@ pub struct AlbumResult {
     /// The CTDB entry the rip matches, or that its repair matches.
     #[serde(default)]
     pub ctdb_match: Option<crate::repair::CtdbMatch>,
+    /// For a repairable album: the corrections, so `--repair` can write the
+    /// copy later without working them out again. Never serialized with the
+    /// result (reports and `--json` don't show it): the results cache keeps
+    /// it beside the result (see `cache::Entry::plans`).
+    #[serde(skip)]
+    pub repair_plan: Option<crate::repair::RepairPlan>,
 }
 
 impl AlbumResult {
@@ -340,6 +346,7 @@ fn blank_result(job: &AlbumJob) -> AlbumResult {
         ctdb_edges: true,
         ar_offset: None,
         ctdb_match: None,
+        repair_plan: None,
         tracks: job
             .tracks
             .iter()
@@ -1181,10 +1188,17 @@ fn verify_ctdb_first_inner(
             Ok(a) => repair::finish(job, a, dest, &[]),
             Err(e) => repair::failed(e),
         };
+        // A repair that wasn't written is kept for --repair to write later.
+        let mut plan = analysis
+            .as_ref()
+            .ok()
+            .filter(|_| outcome == Outcome::Repairable)
+            .and_then(repair::Analysis::repair_plan);
         if opts.ctdb_only {
             ctdb_only_verdict(&mut result, analysis.as_ref().ok(), outcome, &msg);
             let checked = (outcome, msg, entry);
             set_ctdb(&mut result, toc, &checked, analysis.as_ref().ok());
+            result.repair_plan = plan;
             return (result, Some(checked));
         }
         // Not a clean CTDB match: let AccurateRip have its say.
@@ -1198,6 +1212,8 @@ fn verify_ctdb_first_inner(
             (outcome, msg, entry) = crate::slip::run(job, &toc, db, slip, dest, &mut |f| {
                 progress(Stage::Realign, f)
             });
+            // A realigned repair is written in one go: no plan to keep.
+            plan = None;
         }
         (outcome, msg, entry) = repair::with_realign(
             (outcome, msg, entry),
@@ -1213,6 +1229,7 @@ fn verify_ctdb_first_inner(
         let checked = (outcome, msg.clone(), entry);
         let tracks = analysis.as_ref().ok().filter(|_| checked == as_ripped);
         set_ctdb(&mut ar, toc, &checked, tracks);
+        ar.repair_plan = plan;
         if outcome == Outcome::Failed {
             ar.recheck = true;
         }
@@ -1317,6 +1334,11 @@ fn verify_ctdb_first_inner(
             // As above: the counts aren't for a realigned rip.
             let tracks = analysis.as_ref().ok().filter(|_| !from_realign);
             set_ctdb(&mut ar, toc, &checked, tracks);
+            // With the weak match distrusted, the plan is the repair the
+            // check settled on: kept for --repair, as above.
+            if outcome == Outcome::Repairable {
+                ar.repair_plan = tracks.and_then(repair::Analysis::repair_plan);
+            }
             if let Some(recheck) = outcome.recheck().filter(|_| outcome != Outcome::Verified) {
                 ar.recheck = recheck;
             }

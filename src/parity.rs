@@ -738,7 +738,7 @@ pub fn find_offset(enc: &ParityEncoder, db_syn: &[u16]) -> Option<(i64, bool)> {
 }
 
 /// One corrected word: XOR `diff` into word `word` of the rip.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Fix {
     pub word: usize,
     pub diff: u16,
