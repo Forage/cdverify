@@ -189,6 +189,7 @@ fn main() -> Result<std::process::ExitCode> {
         run_headless(&mut app, rx, cli.json.then(events::Emitter::default))
     } else {
         let mut terminal = ratatui::init();
+        quiet_worker_panics();
         execute!(std::io::stdout(), EnableMouseCapture)?;
         let result = run_tui(&mut terminal, &mut app, rx);
         let _ = execute!(std::io::stdout(), DisableMouseCapture);
@@ -198,6 +199,21 @@ fn main() -> Result<std::process::ExitCode> {
         }
         result.map(|()| std::process::ExitCode::SUCCESS)
     }
+}
+
+/// Keeps panics off the TUI's screen unless they end it. ratatui's panic
+/// hook restores the terminal on any panic, but workers and repairs catch
+/// theirs and go on (reporting them in their results), which would leave
+/// the TUI drawing into a terminal out of raw mode, with the message
+/// printed over it. Only the main thread's panics reach ratatui's hook.
+fn quiet_worker_panics() {
+    let main = thread::current().id();
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if thread::current().id() == main {
+            hook(info);
+        }
+    }));
 }
 
 /// Scans `root` and processes folders on `threads` worker threads.
@@ -806,16 +822,21 @@ fn run_headless(
             None => {
                 if let Event::Done { albums, .. } = &ev {
                     for a in albums.iter().filter(|a| shown(a)) {
-                        println!("{:<18} {}  [{}]", a.verdict.label(), a.title, a.reason);
+                        events::print(format_args!(
+                            "{:<18} {}  [{}]",
+                            a.verdict.label(),
+                            a.title,
+                            a.reason
+                        ));
                         if let Some(r) = &a.repair {
-                            println!("{:<18} {r}", "");
+                            events::print(format_args!("{:<18} {r}", ""));
                         }
                     }
                 }
             }
         }
         app.handle(ev);
-        // Nobody reads the rest (`cdverify --json lib | head`): stop, but
+        // Nobody reads the rest (`cdverify --headless lib | head`): stop, but
         // keep what's been checked so far.
         if events::reader_gone() {
             break;

@@ -265,11 +265,7 @@ pub fn internal_error(
     title: String,
     panic: &(dyn std::any::Any + Send),
 ) -> AlbumResult {
-    let what = panic
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("panic");
+    let what = panic_message(panic);
     let job = AlbumJob {
         dir: dir.to_path_buf(),
         title,
@@ -280,6 +276,15 @@ pub fn internal_error(
     result.reason = format!("Internal error: {what}");
     result.recheck = true;
     result
+}
+
+/// A caught panic's message, or "panic" if it has none.
+pub fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("panic")
 }
 
 /// What an album's check is doing: each pass over its audio starts again

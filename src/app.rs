@@ -461,10 +461,13 @@ impl App {
                     &mut progress,
                 )
             }))
-            .unwrap_or_else(|_| {
+            .unwrap_or_else(|panic| {
                 (
                     crate::repair::Outcome::Failed,
-                    "Repair check failed: internal error".into(),
+                    format!(
+                        "Repair check failed: internal error: {}",
+                        crate::verify::panic_message(&*panic)
+                    ),
                     None,
                 )
             });

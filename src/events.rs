@@ -37,6 +37,12 @@ pub fn reader_gone() -> bool {
 /// Prints one event line. Standard output is line buffered, so each line
 /// goes out as soon as it's complete.
 pub fn emit(event: Value) {
+    print(event);
+}
+
+/// Prints one line to standard output, as [`emit`] does, for --headless's
+/// text output too.
+pub fn print(line: impl std::fmt::Display) {
     use std::io::Write;
     if reader_gone() {
         return;
@@ -44,7 +50,7 @@ pub fn emit(event: Value) {
     // A reader that has gone away wants nothing more: stop printing rather
     // than panic, as println! would.
     let mut out = std::io::stdout().lock();
-    if let Err(e) = writeln!(out, "{event}").and_then(|()| out.flush())
+    if let Err(e) = writeln!(out, "{line}").and_then(|()| out.flush())
         && e.kind() == std::io::ErrorKind::BrokenPipe
     {
         READER_GONE.store(true, Ordering::Relaxed);
