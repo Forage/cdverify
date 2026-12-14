@@ -156,11 +156,19 @@ impl Galois {
 }
 
 /// Berlekamp–Massey (CUETools' `calcSigmaMBM`): error locator from the
-/// syndrome. Returns the number of errors, or `None` if uncorrectable.
-fn calc_sigma(g: &Galois, npar: usize, sigma: &mut [u32], syn: &[u32]) -> Option<usize> {
-    let mut sg0 = vec![0u32; npar + 1];
-    let mut sg1 = vec![0u32; npar + 1];
-    let mut wk = vec![0u32; npar + 1];
+/// syndrome. Returns the number of errors, or `None` if uncorrectable or if
+/// they would be `limit` or more (the count only grows as it goes, so the
+/// search for a wrong offset can stop early).
+fn calc_sigma(
+    g: &Galois,
+    npar: usize,
+    sigma: &mut [u32],
+    syn: &[u32],
+    limit: usize,
+) -> Option<usize> {
+    // `sg0` is nonzero only up to `jisu0`, `sg1` up to `jisu1`.
+    let mut sg0 = [0u32; MAX_NPAR + 2];
+    let mut sg1 = [0u32; MAX_NPAR + 2];
     sg0[1] = 1;
     sg1[0] = 1;
     let mut jisu0 = 1usize;
@@ -173,7 +181,9 @@ fn calc_sigma(g: &Galois, npar: usize, sigma: &mut [u32], syn: &[u32]) -> Option
         }
         if d != 0 {
             let logd = g.log(d);
-            for i in 0..=n {
+            let top = jisu0.max(jisu1).min(n);
+            let mut wk = [0u32; MAX_NPAR + 2];
+            for i in 0..=top {
                 wk[i] = sg1[i] ^ g.mul_exp(sg0[i], logd);
             }
             let js = (n as isize - m) as usize;
@@ -184,8 +194,11 @@ fn calc_sigma(g: &Galois, npar: usize, sigma: &mut [u32], syn: &[u32]) -> Option
                 m = n as isize - jisu1 as isize;
                 jisu1 = js;
                 jisu0 = js;
+                if jisu1 >= limit {
+                    return None;
+                }
             }
-            sg1[..npar].copy_from_slice(&wk[..npar]);
+            sg1 = wk;
         }
         for i in (1..=jisu0).rev() {
             sg0[i] = sg0[i - 1];
@@ -729,9 +742,10 @@ pub fn find_offset(enc: &ParityEncoder, db_syn: &[u16]) -> Option<(i64, bool)> {
         // enough (roughly `(stridecount / 65535)^(npar/2) / (npar/2)!`)
         // that some of the ~`stride` offsets tried would pass. One error
         // fewer leaves a word of redundancy to rule those out.
-        if let Some(n) = calc_sigma(g, npar, &mut sigma, &syn)
+        let limit = best.map_or(npar / 2, |b| b.1);
+        if let Some(n) = calc_sigma(g, npar, &mut sigma, &syn, limit)
             && n > 0
-            && n < best.map_or(npar / 2, |b| b.1)
+            && n < limit
             && chien_search(g, &mut errpos, geo.stridecount, n, &sigma)
         {
             best = Some((offset, n));
@@ -770,7 +784,7 @@ pub fn compute_fixes(
         if syn.iter().all(|&s| s == 0) {
             continue;
         }
-        let n = calc_sigma(g, npar, &mut sigma, &syn)?;
+        let n = calc_sigma(g, npar, &mut sigma, &syn, npar / 2 + 1)?;
         if n == 0 || n > npar / 2 || !chien_search(g, &mut errpos, geo.stridecount, n, &sigma) {
             return None;
         }
@@ -827,6 +841,97 @@ pub fn crc_window(geo: Geometry, offset: i64) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The original, unbounded version, to check the faster one against.
+    /// The original Berlekamp–Massey (CUETools' `calcSigmaMBM`): error locator from the
+    /// syndrome. Returns the number of errors, or `None` if uncorrectable.
+    fn calc_sigma_ref(g: &Galois, npar: usize, sigma: &mut [u32], syn: &[u32]) -> Option<usize> {
+        let mut sg0 = vec![0u32; npar + 1];
+        let mut sg1 = vec![0u32; npar + 1];
+        let mut wk = vec![0u32; npar + 1];
+        sg0[1] = 1;
+        sg1[0] = 1;
+        let mut jisu0 = 1usize;
+        let mut jisu1 = 0usize;
+        let mut m: isize = -1;
+        for n in 0..npar {
+            let mut d = syn[n];
+            for i in 1..=jisu1 {
+                d ^= g.mul(sg1[i], syn[n - i]);
+            }
+            if d != 0 {
+                let logd = g.log(d);
+                for i in 0..=n {
+                    wk[i] = sg1[i] ^ g.mul_exp(sg0[i], logd);
+                }
+                let js = (n as isize - m) as usize;
+                if js > jisu1 {
+                    for i in 0..=jisu0 {
+                        sg0[i] = g.div_exp(sg1[i], logd);
+                    }
+                    m = n as isize - jisu1 as isize;
+                    jisu1 = js;
+                    jisu0 = js;
+                }
+                sg1[..npar].copy_from_slice(&wk[..npar]);
+            }
+            for i in (1..=jisu0).rev() {
+                sg0[i] = sg0[i - 1];
+            }
+            sg0[0] = 0;
+            jisu0 += 1;
+        }
+        if sg1[jisu1] == 0 {
+            return None;
+        }
+        let n = sigma.len().min(npar);
+        sigma[..n].copy_from_slice(&sg1[..n]);
+        Some(jisu1)
+    }
+
+    #[test]
+    fn calc_sigma_matches_the_reference() {
+        let g = Galois::get();
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..400_000 {
+            let npar = [8, 16][case % 2];
+            // Noise, or the syndrome of a few errors at random positions.
+            let syn: Vec<u32> = if case % 3 == 0 {
+                (0..npar).map(|_| (rand() & 0xffff) as u32).collect()
+            } else {
+                let errs = (rand() % (npar as u64 / 2 + 2)) as usize;
+                let mut s = vec![0u32; npar];
+                for _ in 0..errs {
+                    let pos = (rand() % 5000) as usize;
+                    let val = (rand() % 0xffff + 1) as u32;
+                    for (j, v) in s.iter_mut().enumerate() {
+                        *v ^= g.mul_exp(val, (pos * j) % MAX);
+                    }
+                }
+                s
+            };
+            let mut want = vec![0u32; npar / 2 + 2];
+            let mut got = vec![0u32; npar / 2 + 2];
+            let r = calc_sigma_ref(g, npar, &mut want, &syn);
+            for limit in [npar / 2, npar / 2 + 1, npar + 1] {
+                got.fill(0);
+                let n = calc_sigma(g, npar, &mut got, &syn, limit);
+                match r {
+                    Some(k) if k < limit => {
+                        assert_eq!(n, r, "{syn:?}");
+                        assert_eq!(got, want, "{syn:?}");
+                    }
+                    _ => assert_eq!(n.filter(|&k| k < limit), None, "{syn:?}"),
+                }
+            }
+        }
+    }
 
     fn noise(n: usize, seed: u32) -> Vec<u32> {
         let mut x = seed;
