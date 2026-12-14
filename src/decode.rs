@@ -7,6 +7,7 @@ use std::fs::File;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
+use symphonia::core::audio::{Audio, GenericAudioBufferRef};
 use symphonia::core::codecs::audio::well_known::{CODEC_ID_FLAC, CODEC_ID_VORBIS};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error;
@@ -164,6 +165,11 @@ pub struct Decoded {
     pub verify_ok: Option<bool>,
 }
 
+/// A stereo frame as `L | R << 16`.
+fn pack(l: i16, r: i16) -> u32 {
+    (l as u16 as u32) | ((r as u16 as u32) << 16)
+}
+
 /// Decodes a 16-bit stereo file, handing packed frames (`L | R << 16`) to `sink`.
 /// Any decode error is fatal: for verification a damaged stream is corrupt.
 pub fn decode(path: &Path, verify: bool, mut sink: impl FnMut(&[u32])) -> Result<Decoded> {
@@ -189,14 +195,29 @@ pub fn decode(path: &Path, verify: bool, mut sink: impl FnMut(&[u32])) -> Result
         if buf.spec().channels().count() != 2 {
             bail!("not stereo");
         }
-        buf.copy_to_vec_interleaved(&mut pcm);
         packed.clear();
-        packed.extend(
-            pcm.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|lr| (lr[0] as u16 as u32) | ((lr[1] as u16 as u32) << 16)),
-        );
+        // The common sample formats packed straight from their planes; the
+        // rest through Symphonia's conversion to 16 bits.
+        match &buf {
+            // FLAC and ALAC: scaled to 32 bits, so the top half is the
+            // 16-bit sample (Symphonia's `s >> 16`).
+            GenericAudioBufferRef::S32(b) => {
+                let (l, r) = b.plane_pair(0, 1).ok_or_else(|| anyhow!("not stereo"))?;
+                packed.extend(
+                    l.iter()
+                        .zip(r)
+                        .map(|(&l, &r)| (l as u32 >> 16) | (r as u32 & 0xffff_0000)),
+                );
+            }
+            GenericAudioBufferRef::S16(b) => {
+                let (l, r) = b.plane_pair(0, 1).ok_or_else(|| anyhow!("not stereo"))?;
+                packed.extend(l.iter().zip(r).map(|(&l, &r)| pack(l, r)));
+            }
+            _ => {
+                buf.copy_to_vec_interleaved(&mut pcm);
+                packed.extend(pcm.as_chunks::<2>().0.iter().map(|&[l, r]| pack(l, r)));
+            }
+        }
         frames += packed.len() as u64;
         sink(&packed);
     }
