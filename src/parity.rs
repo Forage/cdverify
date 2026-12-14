@@ -14,7 +14,7 @@
 //! stride ("lead-in") and the final `laststride` words ("lead-out") are kept
 //! aside so the syndrome can be shifted by a pressing offset.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// Parity symbols per column computed (CTDB's maximum).
 pub const MAX_NPAR: usize = 16;
@@ -312,6 +312,10 @@ pub struct ParityEncoder {
     pending: Vec<u16>,
     /// [`ParityEncoder::registers`], once worked out.
     unrotated: OnceLock<Vec<u16>>,
+    /// [`find_offset`]'s syndromes of our first column, in the order it
+    /// tries offsets, as far as a search has needed: every entry of the
+    /// album shares them.
+    search: Mutex<Vec<[u16; MAX_NPAR]>>,
     leadin: Vec<u16>,
     leadout: Vec<u16>,
     pos: usize,
@@ -325,6 +329,7 @@ impl ParityEncoder {
             #[cfg(neon)]
             pending: Vec::new(),
             unrotated: OnceLock::new(),
+            search: Mutex::new(Vec::new()),
             leadin: vec![0; (geo.stride * 2).max(4096 * 4)],
             leadout: vec![0; (geo.stride + geo.laststride).max(4096 * 4)],
             pos: 0,
@@ -338,6 +343,10 @@ impl ParityEncoder {
         let w1 = w0 + frames.len() * 2;
         self.pos = w1;
         self.unrotated.take();
+        self.search
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let word = |w: usize| (frames[(w - w0) / 2] >> ((w - w0) % 2 * 16)) as u16;
         for w in w0..w1.min(self.leadin.len()) {
             self.leadin[w] = word(w);
@@ -718,6 +727,7 @@ pub fn parity_bytes_to_syndrome(npar: usize, bytes: &[u8]) -> Option<Vec<u16>> {
 pub fn find_offset(enc: &ParityEncoder, db_syn: &[u16]) -> Option<(i64, bool)> {
     let g = Galois::get();
     let npar = db_syn.len();
+    debug_assert!(npar <= MAX_NPAR);
     let geo = enc.geometry();
     let half = (geo.stride / 2) as i64;
     let mut best: Option<(i64, usize)> = None;
@@ -726,13 +736,17 @@ pub fn find_offset(enc: &ParityEncoder, db_syn: &[u16]) -> Option<(i64, bool)> {
     // Nearest 0 first: an exact match, usually at a small offset, ends the
     // search before the far offsets' error locators are worked out.
     let offsets = (0..half).flat_map(|o| [o, -o]).skip(1);
-    for offset in offsets {
-        let ours = enc.syndrome(npar, 1, -offset);
-        let syn: Vec<u32> = ours
-            .iter()
-            .zip(db_syn)
-            .map(|(a, b)| (a ^ b) as u32)
-            .collect();
+    let mut search = enc.search.lock().unwrap_or_else(|e| e.into_inner());
+    let mut syn = [0u32; MAX_NPAR];
+    let syn = &mut syn[..npar];
+    for (k, offset) in offsets.enumerate() {
+        if search.len() == k {
+            let ours = enc.syndrome(MAX_NPAR, 1, -offset);
+            search.push(std::array::from_fn(|i| ours[i]));
+        }
+        for ((s, a), b) in syn.iter_mut().zip(&search[k]).zip(db_syn) {
+            *s = (a ^ b) as u32;
+        }
         if syn.iter().all(|&s| s == 0) {
             return Some((offset, true));
         }
@@ -743,7 +757,7 @@ pub fn find_offset(enc: &ParityEncoder, db_syn: &[u16]) -> Option<(i64, bool)> {
         // that some of the ~`stride` offsets tried would pass. One error
         // fewer leaves a word of redundancy to rule those out.
         let limit = best.map_or(npar / 2, |b| b.1);
-        if let Some(n) = calc_sigma(g, npar, &mut sigma, &syn, limit)
+        if let Some(n) = calc_sigma(g, npar, &mut sigma, syn, limit)
             && n > 0
             && n < limit
             && chien_search(g, &mut errpos, geo.stridecount, n, &sigma)
@@ -1057,6 +1071,23 @@ mod tests {
             assert_eq!(ours[i as usize], theirs[j], "frame {i}");
         }
         assert_eq!(offset, -(shift as i64));
+
+        // The syndromes kept from that search serve the next, of either
+        // width, as if worked out afresh, and feeding more frames drops them.
+        let fresh = |n: usize| find_offset(&encode(&ours, stride), &reference[..n]);
+        for n in [8, MAX_NPAR, 8] {
+            assert_eq!(find_offset(&enc, &reference[..n]), fresh(n), "npar {n}");
+        }
+        let mut enc = ParityEncoder::new(geo);
+        enc.push(&ours[..len / 2]);
+        assert_eq!(find_offset(&enc, &reference[..MAX_NPAR]), None);
+        enc.push(&ours[len / 2..]);
+        let mut whole = ParityEncoder::new(geo);
+        whole.push(&ours);
+        assert_eq!(
+            find_offset(&enc, &reference[..MAX_NPAR]),
+            find_offset(&whole, &reference[..MAX_NPAR])
+        );
     }
 
     #[test]
