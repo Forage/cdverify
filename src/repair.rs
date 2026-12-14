@@ -113,6 +113,10 @@ pub enum EntryStatus {
 /// confidence.
 const EXACT_MATCH: &str = "Matches CTDB exactly (confidence ";
 
+/// The least confidence of an entry a repair may go to: one rip's audio is
+/// no better evidence than this rip's.
+pub const MIN_REPAIR_CONFIDENCE: u32 = 2;
+
 /// The confidence and offset of the exact match a [`Outcome::Verified`]
 /// check's message describes.
 pub fn exact_match(msg: &str) -> Option<(u32, i64)> {
@@ -172,7 +176,7 @@ pub struct Analysis {
     plan_index: Option<usize>,
     /// Some track's FLAC MD5 didn't match its audio.
     pub md5_mismatch: bool,
-    /// The most confident repair, if any.
+    /// The most confident repair, if any; see [`Analysis::plan`].
     plan: Option<(u32, i64, Vec<Fix>)>,
     bounds: Arc<[u64]>,
     /// CRC32 of the audio as checked up to each of `bounds` (see
@@ -280,6 +284,17 @@ impl Analysis {
                         EntryStatus::NotRepairable { confidence, reason } => {
                             Some(format!("{reason} (confidence {confidence})"))
                         }
+                        EntryStatus::Repairable {
+                            confidence,
+                            samples,
+                            tracks,
+                            ..
+                        } => Some(format!(
+                            "{samples} samples differ in track{} {}, but too few rips \
+                             have that audio to trust (confidence {confidence})",
+                            if tracks.len() == 1 { "" } else { "s" },
+                            join_numbers(tracks)
+                        )),
                         _ => None,
                     })
                     .collect();
@@ -317,7 +332,7 @@ impl Analysis {
             // On a tie, the first: the rip's own layout before the others.
             .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
             .filter(|&(_, conf)| {
-                conf >= self.distrust_below || self.plan.as_ref().is_none_or(|p| p.0 <= conf)
+                conf >= self.distrust_below || self.plan().is_none_or(|p| p.0 <= conf)
             })
             .map(|v| v.0)
     }
@@ -326,14 +341,28 @@ impl Analysis {
     /// confident one the rip can be repaired to, and of those the one with
     /// the fewest samples to change.
     pub fn best_repairable(&self) -> Option<&EntryStatus> {
-        self.plan_index.map(|i| &self.statuses[i])
+        self.plan_index().map(|i| &self.statuses[i])
+    }
+
+    /// The most confident repair, if its entry has the confidence of at
+    /// least [`MIN_REPAIR_CONFIDENCE`] rips. Repairing to the only rip that
+    /// has some audio would trust that one rip over this one, with nothing
+    /// to say which is right: an exact match that weak doesn't count either
+    /// when AccurateRip disagrees (see [`Analysis::distrust_below`]).
+    fn plan(&self) -> Option<&(u32, i64, Vec<Fix>)> {
+        self.plan.as_ref().filter(|p| p.0 >= MIN_REPAIR_CONFIDENCE)
+    }
+
+    /// The position in `statuses` of the entry [`Analysis::plan`] repairs to.
+    fn plan_index(&self) -> Option<usize> {
+        self.plan().and(self.plan_index)
     }
 
     /// The CTDB TOC of the entry that settles the check: the exact match, or
     /// else the entry a repair goes to. Depends on
     /// [`Analysis::distrust_below`], so ask after setting it.
     pub fn toc(&self) -> Option<&str> {
-        let i = self.verified_index().or(self.plan_index)?;
+        let i = self.verified_index().or(self.plan_index())?;
         self.entry_tocs.get(i).map(String::as_str)
     }
 
@@ -388,8 +417,7 @@ impl Analysis {
         match self.verified() {
             Some((conf, offset)) => Some((conf, offset, &[])),
             None => self
-                .plan
-                .as_ref()
+                .plan()
                 .map(|(conf, offset, fixes)| (*conf, *offset, &fixes[..])),
         }
     }
@@ -415,18 +443,16 @@ impl Analysis {
         if self.verified().is_some() {
             return None;
         }
-        self.plan
-            .as_ref()
-            .map(|(confidence, offset, fixes)| RepairPlan {
-                confidence: *confidence,
-                offset: *offset,
-                fixes: fixes.clone(),
-                bound_crcs: self.bound_crcs.clone(),
-            })
+        self.plan().map(|(confidence, offset, fixes)| RepairPlan {
+            confidence: *confidence,
+            offset: *offset,
+            fixes: fixes.clone(),
+            bound_crcs: self.bound_crcs.clone(),
+        })
     }
 
     pub fn repairable(&self) -> bool {
-        self.verified().is_none() && self.plan.is_some()
+        self.verified().is_none() && self.plan().is_some()
     }
 
     /// CRC32 of the audio checked for tracks `first..last` (indices into
@@ -1590,6 +1616,51 @@ mod tests {
             ..analysis
         };
         assert_eq!(analysis.toc(), Some("0:100:200"));
+    }
+
+    #[test]
+    fn a_repair_needs_more_than_one_rip() {
+        let rep = |confidence| EntryStatus::Repairable {
+            confidence,
+            offset: 0,
+            samples: 957,
+            tracks: vec![3, 4],
+        };
+        let other = EntryStatus::NotRepairable {
+            confidence: 4,
+            reason: "too different from this rip".into(),
+        };
+        // Only one rip has audio close enough to repair to: nothing says it
+        // is right rather than this one.
+        let weak = Analysis {
+            statuses: vec![other.clone(), rep(1)],
+            entry_tocs: ["0:100:200"; 2].map(String::from).to_vec(),
+            plan_index: Some(1),
+            md5_mismatch: false,
+            plan: Some((1, 0, Vec::new())),
+            bounds: vec![0, 100].into(),
+            bound_crcs: Vec::new(),
+            distrust_below: 0,
+            track_matches: Vec::new(),
+            toc_totals: Vec::new(),
+            track_crc_tocs: Vec::new(),
+        };
+        assert_eq!(weak.outcome(), Outcome::NotRepairable);
+        assert_eq!(weak.entry(), None);
+        assert!(weak.repair_plan().is_none());
+        assert_eq!(
+            weak.summary(),
+            "Not repairable: too different from this rip (confidence 4); 957 samples differ in \
+             tracks 3, 4, but too few rips have that audio to trust (confidence 1)"
+        );
+        // Two rips are enough, as for an exact match.
+        let two = Analysis {
+            statuses: vec![other, rep(2)],
+            plan: Some((2, 0, Vec::new())),
+            ..weak
+        };
+        assert_eq!(two.outcome(), Outcome::Repairable);
+        assert_eq!(two.entry(), Some(CtdbMatch::new(2, 0)));
     }
 
     #[test]
