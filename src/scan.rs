@@ -14,6 +14,7 @@ use walkdir::WalkDir;
 use crate::cue::{self, CueTrack};
 use crate::decode;
 use crate::disc::SECTOR_FRAMES;
+use crate::verify::Ineligible;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -33,12 +34,6 @@ pub fn audio_kind(path: &Path) -> Option<Kind> {
         _ => return None,
     })
 }
-
-/// Problems that make a track non-CD audio (see `app::is_non_cd`).
-pub const LOSSY: &str = "lossy format";
-pub const UNSUPPORTED: &str = "unsupported format";
-/// Start of the problem for files Symphonia can't open.
-pub const CANNOT_DECODE: &str = "cannot decode";
 
 fn is_cue(path: &Path) -> bool {
     path.extension()
@@ -147,7 +142,7 @@ pub struct TrackInfo {
     /// A `CUESHEET` tag (foobar2000 and CUETools embed the sheet this way).
     pub cue_tag: Option<String>,
     /// Why this file cannot be checked, if it can't.
-    pub problem: Option<String>,
+    pub problem: Option<Ineligible>,
 }
 
 /// An ALAC stream's bit depth, from its magic cookie: Symphonia's MP4 reader
@@ -167,11 +162,11 @@ pub fn probe_track(path: &Path) -> TrackInfo {
     };
     match audio_kind(path) {
         Some(Kind::Lossy) => {
-            info.problem = Some(LOSSY.into());
+            info.problem = Some(Ineligible::LossyFormat);
             return info;
         }
         Some(Kind::Unsupported) => {
-            info.problem = Some(UNSUPPORTED.into());
+            info.problem = Some(Ineligible::UnsupportedFormat);
             return info;
         }
         _ => {}
@@ -179,11 +174,13 @@ pub fn probe_track(path: &Path) -> TrackInfo {
     let mut opened = match decode::open(path, false) {
         Ok(o) => o,
         Err(e) if e.is::<decode::LossyCodec>() => {
-            info.problem = Some(LOSSY.into());
+            info.problem = Some(Ineligible::LossyFormat);
             return info;
         }
         Err(e) => {
-            info.problem = Some(format!("{CANNOT_DECODE}: {e}"));
+            info.problem = Some(Ineligible::CannotDecode {
+                error: e.to_string(),
+            });
             return info;
         }
     };
@@ -255,7 +252,7 @@ fn probe_file(path: &Path, sheets: &[(PathBuf, String)]) -> Vec<TrackInfo> {
     match split_image(&info, &sheet) {
         Some(tracks) => tracks,
         None => {
-            info.problem = Some("CUE sheet doesn't fit the audio".into());
+            info.problem = Some(Ineligible::CueMisfit);
             vec![info]
         }
     }

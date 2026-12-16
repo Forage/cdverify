@@ -460,6 +460,8 @@ impl App {
                     &mismatched,
                     &mut progress,
                 )
+                // The screen shows no entries.
+                .0
             }))
             .unwrap_or_else(|panic| {
                 (
@@ -590,10 +592,16 @@ fn apply_repair(
 }
 
 pub fn is_non_cd(a: &AlbumResult) -> bool {
+    use crate::verify::Ineligible;
     a.verdict == Verdict::CannotCheck
-        && (a.reason.starts_with(crate::verify::NOT_CD_QUALITY)
-            || a.reason == crate::scan::LOSSY
-            || a.reason == crate::scan::UNSUPPORTED)
+        && matches!(
+            a.cannot_check,
+            Some(
+                Ineligible::NotCdQuality { .. }
+                    | Ineligible::LossyFormat
+                    | Ineligible::UnsupportedFormat
+            )
+        )
 }
 
 #[cfg(test)]

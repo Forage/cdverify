@@ -124,6 +124,9 @@ pub struct TrackResult {
     /// its parity data and an entry gives track CRCs.
     #[serde(default)]
     pub ctdb: Option<crate::repair::CtdbTrack>,
+    /// Why the track's file can't be checked (`note`, as a code).
+    #[serde(default)]
+    pub problem: Option<Ineligible>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,6 +227,14 @@ pub struct AlbumResult {
     /// The CTDB entry the rip matches, or that its repair matches.
     #[serde(default)]
     pub ctdb_match: Option<crate::repair::CtdbMatch>,
+    /// What the CTDB check found for each entry (`None` if no check ran to
+    /// the end, or the outcome comes from realigning a sample slip).
+    #[serde(default)]
+    pub ctdb_entries: Option<Vec<crate::repair::EntryResult>>,
+    /// Why the album can't be checked at all (`reason`, as a code). Such
+    /// albums aren't cached.
+    #[serde(default)]
+    pub cannot_check: Option<Ineligible>,
     /// For a repairable album: the corrections, so `--repair` can write the
     /// copy later without working them out again. Never serialized with the
     /// result (reports and `--json` don't show it): the results cache keeps
@@ -351,6 +362,8 @@ fn blank_result(job: &AlbumJob) -> AlbumResult {
         ctdb_edges: true,
         ar_offset: None,
         ctdb_match: None,
+        ctdb_entries: None,
+        cannot_check: None,
         repair_plan: None,
         tracks: job
             .tracks
@@ -365,9 +378,10 @@ fn blank_result(job: &AlbumJob) -> AlbumResult {
                 confidence: 0,
                 offset: 0,
                 status: TrackStatus::Unchecked,
-                note: t.problem.clone(),
+                note: t.problem.as_ref().map(ToString::to_string),
                 disputed: None,
                 ctdb: None,
+                problem: t.problem.clone(),
             })
             .collect(),
     }
@@ -467,8 +481,9 @@ fn verify_with_inner(
     progress: Progress<'_>,
 ) -> AlbumResult {
     let mut result = blank_result(job);
-    if let Err(reason) = check_eligible(job) {
-        result.reason = reason;
+    if let Err(why) = check_eligible(job) {
+        result.reason = why.to_string();
+        result.cannot_check = Some(why);
         result.recheck = true;
         return result;
     }
@@ -867,7 +882,6 @@ fn unchecked_weak_ctdb(a: &AlbumResult, opts: &Options) -> bool {
             || a.reason
                 .contains(&format!("{AR_CANNOT_CONFIRM}: {AR_LOOKUP_FAILED}")))
 }
-const UNKNOWN_LENGTH: &str = "Unknown track length";
 const NOT_IN_CTDB: &str = "; not in CTDB";
 
 /// What an album AccurateRip finds errors in says once CTDB outvotes it.
@@ -986,13 +1000,11 @@ pub fn cached_valid(albums: &[AlbumResult], opts: &Options) -> bool {
     albums
         .iter()
         .all(|a| a.ctdb_first == opts.ctdb_first && a.ctdb_only == opts.ctdb_only)
-        // Probing again is cheap, and newer versions may open more files
-        // or read more of their parameters.
-        && albums.iter().all(|a| !probe_incomplete(&a.reason))
-        // Nor are albums that can't be checked at all final: rejecting one
+        // Albums that can't be checked at all aren't final: rejecting one
         // takes no decoding, and newer versions accept more (a hidden
-        // track's file, a data track in the track total). Versions before
-        // this one cached them.
+        // track's file, a data track in the track total) and may open more
+        // files or read more of their parameters. Versions before this one
+        // cached them.
         && albums.iter().all(|a| a.verdict != Verdict::CannotCheck)
         // Sample slips found before they could be repaired get another look.
         && albums.iter().all(|a| {
@@ -1065,16 +1077,6 @@ pub fn stale_ctdb_match(albums: &[AlbumResult]) -> bool {
     })
 }
 
-/// Whether an ineligible album's `reason` blames a file that couldn't be
-/// opened, or a format parameter or length that couldn't be read (shown as 0).
-fn probe_incomplete(reason: &str) -> bool {
-    reason.starts_with(crate::scan::CANNOT_DECODE)
-        || reason == UNKNOWN_LENGTH
-        || reason
-            .strip_prefix(NOT_CD_QUALITY)
-            .is_some_and(|r| r.contains("(0 Hz") || r.contains(" 0 bit") || r.contains(" 0 ch"))
-}
-
 /// The AccurateRip result for a CTDB-first check: `ar` if given, else a fresh
 /// [`verify`].
 fn accuraterip(
@@ -1123,8 +1125,9 @@ fn verify_ctdb_first_inner(
     let mut result = blank_result(job);
     result.ctdb_first = true;
     result.ctdb_only = opts.ctdb_only;
-    if let Err(reason) = check_eligible(job) {
-        result.reason = reason;
+    if let Err(why) = check_eligible(job) {
+        result.reason = why.to_string();
+        result.cannot_check = Some(why);
         result.recheck = true;
         return (result, None);
     }
@@ -1412,8 +1415,10 @@ fn set_ctdb(
     set_ctdb_tracks(result, analysis);
 }
 
-/// Gives each track what CTDB says about it, from the CTDB check.
+/// Gives the album what CTDB says about each entry, and each track what it
+/// says about the track, from the CTDB check.
 fn set_ctdb_tracks(result: &mut AlbumResult, analysis: Option<&repair::Analysis>) {
+    result.ctdb_entries = analysis.map(repair::Analysis::entries);
     let Some(tracks) = analysis
         .map(repair::Analysis::tracks)
         .filter(|t| t.len() == result.tracks.len())
@@ -2071,29 +2076,88 @@ fn sample_slip(
     ))
 }
 
-/// Start of the reason for albums that aren't 44.1 kHz/16-bit stereo.
-pub const NOT_CD_QUALITY: &str = "Not CD quality";
+/// Why an album can't be checked at all, found before any decoding or
+/// lookup. Shown as `reason`, and in the JSON output as `cannot_check`: an
+/// object whose `code` is the variant's name in snake case, with its fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum Ineligible {
+    LossyFormat,
+    /// A lossless (or unknown) format cdverify can't decode, by its
+    /// extension (see [`crate::scan::audio_kind`]).
+    UnsupportedFormat,
+    /// A file that couldn't be opened, with the decoder's error.
+    CannotDecode {
+        error: String,
+    },
+    /// A CUE sheet (a file, or one in the audio's tags) doesn't fit the
+    /// audio it describes.
+    CueMisfit,
+    /// Not 44.1 kHz/16-bit stereo; 0 for a parameter that couldn't be read.
+    NotCdQuality {
+        sample_rate: u32,
+        bits: u32,
+        channels: usize,
+    },
+    UnknownLength,
+    NotWholeSectors,
+    TrackTooShort,
+    /// The track numbers aren't 1 to the number of tracks.
+    TrackNumbers,
+    /// Fewer tracks than the track total.
+    Incomplete {
+        tracks: u32,
+        total: u32,
+    },
+    TooManyTracks,
+    TooLong,
+}
+
+impl std::fmt::Display for Ineligible {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Ineligible::LossyFormat => f.write_str("lossy format"),
+            Ineligible::UnsupportedFormat => f.write_str("unsupported format"),
+            Ineligible::CannotDecode { error } => write!(f, "cannot decode: {error}"),
+            Ineligible::CueMisfit => f.write_str("CUE sheet doesn't fit the audio"),
+            Ineligible::NotCdQuality {
+                sample_rate,
+                bits,
+                channels,
+            } => write!(
+                f,
+                "Not CD quality ({sample_rate} Hz, {bits} bit, {channels} ch)"
+            ),
+            Ineligible::UnknownLength => f.write_str("Unknown track length"),
+            Ineligible::NotWholeSectors => f.write_str("Track length is not whole CD sectors"),
+            Ineligible::TrackTooShort => f.write_str("Track too short"),
+            Ineligible::TrackNumbers => f.write_str("Incomplete album (track numbers not 1..n)"),
+            Ineligible::Incomplete { tracks, total } => {
+                write!(f, "Incomplete album ({tracks} of {total} tracks)")
+            }
+            Ineligible::TooManyTracks => f.write_str("More than 99 tracks"),
+            Ineligible::TooLong => f.write_str("Longer than a CD can hold"),
+        }
+    }
+}
 
 /// Checks that an album can be verified at all (lossless CD audio, complete).
-fn check_eligible(job: &AlbumJob) -> Result<(), String> {
+fn check_eligible(job: &AlbumJob) -> Result<(), Ineligible> {
     if let Some(problem) = job.tracks.iter().find_map(|t| t.problem.clone()) {
         return Err(problem);
     }
     for t in &job.tracks {
         if t.sample_rate != Some(44100) || t.bits != Some(16) || t.channels != Some(2) {
-            return Err(format!(
-                "{NOT_CD_QUALITY} ({} Hz, {} bit, {} ch)",
-                t.sample_rate.unwrap_or(0),
-                t.bits.unwrap_or(0),
-                t.channels.unwrap_or(0)
-            ));
+            return Err(Ineligible::NotCdQuality {
+                sample_rate: t.sample_rate.unwrap_or(0),
+                bits: t.bits.unwrap_or(0),
+                channels: t.channels.unwrap_or(0),
+            });
         }
         match t.frames {
-            None => return Err(UNKNOWN_LENGTH.into()),
-            Some(f) if f % SECTOR_FRAMES != 0 => {
-                return Err("Track length is not whole CD sectors".into());
-            }
-            Some(f) if f < 5 * SECTOR_FRAMES => return Err("Track too short".into()),
+            None => return Err(Ineligible::UnknownLength),
+            Some(f) if f % SECTOR_FRAMES != 0 => return Err(Ineligible::NotWholeSectors),
+            Some(f) if f < 5 * SECTOR_FRAMES => return Err(Ineligible::TrackTooShort),
             _ => {}
         }
     }
@@ -2104,7 +2168,7 @@ fn check_eligible(job: &AlbumJob) -> Result<(), String> {
         .enumerate()
         .any(|(i, &num)| num != Some(i as u32 + 1))
     {
-        return Err("Incomplete album (track numbers not 1..n)".into());
+        return Err(Ineligible::TrackNumbers);
     }
     // One track more than there are is what taggers make of an Enhanced
     // CD's data track: such an album is checked, and called incomplete
@@ -2114,10 +2178,10 @@ fn check_eligible(job: &AlbumJob) -> Result<(), String> {
         && total != n
         && total != n + 1
     {
-        return Err(incomplete(n, total));
+        return Err(Ineligible::Incomplete { tracks: n, total });
     }
     if n > 99 {
-        return Err("More than 99 tracks".into());
+        return Err(Ineligible::TooManyTracks);
     }
     // Which also keeps the u32 sector arithmetic on TOCs from overflowing.
     let sectors = job
@@ -2128,13 +2192,9 @@ fn check_eligible(job: &AlbumJob) -> Result<(), String> {
         .chain(job.hidden.as_ref().and_then(|h| h.frames))
         .fold(0u64, |a, f| a.saturating_add(f / SECTOR_FRAMES));
     if sectors > MAX_CD_SECTORS {
-        return Err("Longer than a CD can hold".into());
+        return Err(Ineligible::TooLong);
     }
     Ok(())
-}
-
-fn incomplete(n: u32, total: u32) -> String {
-    format!("Incomplete album ({n} of {total} tracks)")
 }
 
 /// An album whose track total is one more than its tracks, which neither
@@ -2146,8 +2206,13 @@ fn incomplete_unless_found(job: &AlbumJob, result: &mut AlbumResult) {
         && result.verdict == Verdict::NotFound
         && result.data_track.is_none()
     {
+        let why = Ineligible::Incomplete {
+            tracks: n,
+            total: n + 1,
+        };
         result.verdict = Verdict::CannotCheck;
-        result.reason = incomplete(n, n + 1);
+        result.reason = why.to_string();
+        result.cannot_check = Some(why);
     }
 }
 
@@ -2254,6 +2319,36 @@ fn candidate_offsets(
 mod tests {
     use super::*;
 
+    #[test]
+    fn reasons_an_album_cant_be_checked_read_as_before() {
+        let quality = Ineligible::NotCdQuality {
+            sample_rate: 96000,
+            bits: 24,
+            channels: 2,
+        };
+        assert_eq!(
+            quality.to_string(),
+            "Not CD quality (96000 Hz, 24 bit, 2 ch)"
+        );
+        assert_eq!(
+            serde_json::to_value(&quality).unwrap(),
+            serde_json::json!({"code": "not_cd_quality", "sample_rate": 96000, "bits": 24, "channels": 2})
+        );
+        let short = Ineligible::Incomplete {
+            tracks: 9,
+            total: 10,
+        };
+        assert_eq!(short.to_string(), "Incomplete album (9 of 10 tracks)");
+        assert_eq!(
+            serde_json::to_value(Ineligible::UnsupportedFormat).unwrap(),
+            serde_json::json!({"code": "unsupported_format"})
+        );
+        let broken = Ineligible::CannotDecode {
+            error: "bad header".into(),
+        };
+        assert_eq!(broken.to_string(), "cannot decode: bad header");
+    }
+
     /// A track for [`ar_verdict`]: its status, AccurateRip checksums and
     /// offset.
     fn ar_track(status: TrackStatus, crc: u32, offset: i64) -> TrackResult {
@@ -2269,6 +2364,7 @@ mod tests {
             note: None,
             disputed: None,
             ctdb: None,
+            problem: None,
         }
     }
 
@@ -2530,6 +2626,7 @@ mod tests {
             note: None,
             disputed: None,
             ctdb: None,
+            problem: None,
         }
     }
 
@@ -2843,7 +2940,7 @@ mod tests {
         let mut a = blank_result(&job);
         // An album that couldn't be checked at all, as older versions
         // cached it: a newer one may accept it.
-        a.reason = "Incomplete album (track numbers not 1..n)".into();
+        a.reason = Ineligible::TrackNumbers.to_string();
         assert!(!cached_valid(std::slice::from_ref(&a), &opts));
         a.verdict = Verdict::Accurate;
         assert!(cached_valid(std::slice::from_ref(&a), &opts));
