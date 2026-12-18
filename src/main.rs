@@ -283,7 +283,7 @@ fn maybe_repair(
     db: &Db,
     ro: &RepairOptions,
     write: bool,
-    known: Option<repair::Checked>,
+    known: Option<(repair::Checked, Option<Vec<repair::EntryResult>>)>,
     plan: Option<(&str, &repair::RepairPlan)>,
     progress: verify::Progress<'_>,
 ) {
@@ -309,12 +309,17 @@ fn maybe_repair(
                 progress(verify::Stage::Repair, f)
             }))
         };
+        let mut entries = None;
+        let known = known.map(|(checked, e)| {
+            entries = e;
+            checked
+        });
         let (outcome, msg, entry) = known.or_else(planned).unwrap_or_else(|| {
             let distrust = match album.verdict {
                 verify::Verdict::RipErrors => ro.weak_below,
                 _ => 0,
             };
-            repair::run(
+            let (checked, e) = repair::run(
                 job,
                 &toc,
                 db,
@@ -324,7 +329,9 @@ fn maybe_repair(
                 distrust,
                 &album.mismatched(),
                 &mut |f| progress(verify::Stage::Repair, f),
-            )
+            );
+            entries = e;
+            checked
         });
         let outvoted = outcome == repair::Outcome::Verified
             && repair::exact_match(&msg)
@@ -345,6 +352,7 @@ fn maybe_repair(
         album.repair_outcome = Some(outcome);
         album.repair = Some(msg);
         album.ctdb_match = entry;
+        album.ctdb_entries = entries;
     }
 }
 
@@ -482,7 +490,8 @@ fn check_both(
     let write = !opts.ctdb_first;
     let known = checked
         .filter(|_| inverted.ctdb_toc == normal.ctdb_toc)
-        .filter(|(o, ..)| !(write && ro.out.is_some() && *o == repair::Outcome::Repairable));
+        .filter(|(o, ..)| !(write && ro.out.is_some() && *o == repair::Outcome::Repairable))
+        .map(|c| (c, inverted.ctdb_entries.clone()));
     let plan = plan_for(&inverted);
     maybe_repair(&mut normal, job, root, db, ro, write, known, plan, progress);
     (normal, inverted)

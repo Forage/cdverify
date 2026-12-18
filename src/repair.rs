@@ -105,8 +105,78 @@ pub enum EntryStatus {
     },
     NotRepairable {
         confidence: u32,
-        reason: String,
+        reason: Why,
     },
+}
+
+/// Why the rip can't be repaired to a CTDB entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Why {
+    /// The entry's parity data is laid out for another stride.
+    DifferentStride,
+    NoCrc,
+    NoSyndrome,
+    /// The rip doesn't line up with the entry at any offset.
+    TooDifferent,
+    /// Not looked at closely: a more confident entry settles the check.
+    Outdone,
+    NoRepairData,
+    ParityTooShort,
+    ParityMismatch,
+    TooMuchDamage,
+    CrcFails,
+    /// The entry is repairable, but has fewer rips than
+    /// [`MIN_REPAIR_CONFIDENCE`]. Only in [`EntryResult`].
+    TooFewRips,
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Why::DifferentStride => "different parity stride",
+            Why::NoCrc => "CTDB's entry has no CRC32 to check against",
+            Why::NoSyndrome => "no syndrome",
+            Why::TooDifferent => "too different from this rip",
+            Why::Outdone => "a more confident entry matches or repairs this rip",
+            Why::NoRepairData => "differs, and CTDB has no repair data for it",
+            Why::ParityTooShort => "parity file too short",
+            Why::ParityMismatch => "parity file doesn't match its entry",
+            Why::TooMuchDamage => "too much damage for the repair data",
+            Why::CrcFails => "corrected audio fails CTDB's CRC check",
+            Why::TooFewRips => "too few rips have that audio to trust",
+        })
+    }
+}
+
+/// What the CTDB check found for one entry, for the JSON output and the
+/// report (see [`Analysis::entries`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct EntryResult {
+    /// `verified` (the rip matches it exactly), `repairable` or
+    /// `not_repairable`.
+    pub status: EntryKind,
+    pub confidence: u32,
+    /// Where the rip lines up with the entry, as in [`CtdbMatch`].
+    pub offset: Option<i64>,
+    /// For a repairable entry: the samples and the tracks a repair changes.
+    pub samples: Option<usize>,
+    pub tracks: Option<Vec<u32>>,
+    /// Why the rip isn't repaired to the entry.
+    pub reason: Option<Why>,
+    /// For an exact match: the frames at the start and the end of the disc
+    /// that the entry's CRC32 leaves out, so it can't vouch for them.
+    pub left_out: Option<(u64, u64)>,
+    /// The check went by this entry: the rip's match, or its repair.
+    pub settles: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    Verified,
+    Repairable,
+    NotRepairable,
 }
 
 /// How [`Analysis::summary`] starts for an exact match, before its
@@ -290,10 +360,10 @@ impl Analysis {
                             tracks,
                             ..
                         } => Some(format!(
-                            "{samples} samples differ in track{} {}, but too few rips \
-                             have that audio to trust (confidence {confidence})",
+                            "{samples} samples differ in track{} {}, but {} (confidence {confidence})",
                             if tracks.len() == 1 { "" } else { "s" },
-                            join_numbers(tracks)
+                            join_numbers(tracks),
+                            Why::TooFewRips
                         )),
                         _ => None,
                     })
@@ -364,6 +434,53 @@ impl Analysis {
     pub fn toc(&self) -> Option<&str> {
         let i = self.verified_index().or(self.plan_index())?;
         self.entry_tocs.get(i).map(String::as_str)
+    }
+
+    /// What the check found for each entry, in CTDB's order.
+    pub fn entries(&self) -> Vec<EntryResult> {
+        let settles = self.verified_index().or(self.plan_index());
+        let total = self.bounds.last().copied().unwrap_or(0);
+        let blank = |status, confidence, i| EntryResult {
+            status,
+            confidence,
+            offset: None,
+            samples: None,
+            tracks: None,
+            reason: None,
+            left_out: None,
+            settles: settles == Some(i),
+        };
+        self.statuses
+            .iter()
+            .enumerate()
+            .map(|(i, s)| match s {
+                EntryStatus::Verified {
+                    confidence,
+                    offset,
+                    window: (a, b),
+                } => EntryResult {
+                    offset: Some(CtdbMatch::new(*confidence, *offset).offset),
+                    left_out: Some((*a, total.saturating_sub(*b))),
+                    ..blank(EntryKind::Verified, *confidence, i)
+                },
+                EntryStatus::Repairable {
+                    confidence,
+                    offset,
+                    samples,
+                    tracks,
+                } => EntryResult {
+                    offset: Some(CtdbMatch::new(*confidence, *offset).offset),
+                    samples: Some(*samples),
+                    tracks: Some(tracks.clone()),
+                    reason: (*confidence < MIN_REPAIR_CONFIDENCE).then_some(Why::TooFewRips),
+                    ..blank(EntryKind::Repairable, *confidence, i)
+                },
+                EntryStatus::NotRepairable { confidence, reason } => EntryResult {
+                    reason: Some(*reason),
+                    ..blank(EntryKind::NotRepairable, *confidence, i)
+                },
+            })
+            .collect()
     }
 
     /// The frames `[a, b)` of the rip that the [`verified`](Self::verified)
@@ -762,74 +879,70 @@ impl Pass {
         };
 
         // An entry's status, where it lines up with the rip, and its repair.
+        type Evaluated = (EntryStatus, Option<i64>, Option<Vec<Fix>>);
         // `bar`: the confidence of the best entry so far, which a less
         // confident one can't beat, so its repair data isn't downloaded.
-        let evaluate =
-            |e: &CtdbEntry, bar: u32| -> Result<(EntryStatus, Option<i64>, Option<Vec<Fix>>)> {
-                let conf = e.confidence;
-                let not = |reason: &str| {
-                    let status = EntryStatus::NotRepairable {
-                        confidence: conf,
-                        reason: reason.into(),
-                    };
-                    (status, None, None)
+        let evaluate = |e: &CtdbEntry, bar: u32| -> Result<Evaluated> {
+            let conf = e.confidence;
+            let not = |reason: Why| {
+                let status = EntryStatus::NotRepairable {
+                    confidence: conf,
+                    reason,
                 };
-                if entry_stride(e) != stride_frames {
-                    return Ok(not("different parity stride"));
-                }
-                // Without CTDB's CRC32 neither a match nor a repair can be confirmed.
-                let Some(crc32) = e.crc32 else {
-                    return Ok(not("CTDB's entry has no CRC32 to check against"));
+                (status, None, None)
+            };
+            if entry_stride(e) != stride_frames {
+                return Ok(not(Why::DifferentStride));
+            }
+            // Without CTDB's CRC32 neither a match nor a repair can be confirmed.
+            let Some(crc32) = e.crc32 else {
+                return Ok(not(Why::NoCrc));
+            };
+            let Some(head) = entry_syndrome(e) else {
+                return Ok(not(Why::NoSyndrome));
+            };
+            let Some((offset, exact)) = parity::find_offset(&enc, &head) else {
+                return Ok(not(Why::TooDifferent));
+            };
+            let at = |(status, _, fixes)| (status, Some(offset), fixes);
+            if exact && window_crc(offset, &[]) == Some(crc32) {
+                let status = EntryStatus::Verified {
+                    confidence: conf,
+                    offset,
+                    window: parity::crc_window(geo, offset),
                 };
-                let Some(head) = entry_syndrome(e) else {
-                    return Ok(not("no syndrome"));
-                };
-                let Some((offset, exact)) = parity::find_offset(&enc, &head) else {
-                    return Ok(not("too different from this rip"));
-                };
-                let at = |(status, _, fixes)| (status, Some(offset), fixes);
-                if exact && window_crc(offset, &[]) == Some(crc32) {
-                    let status = EntryStatus::Verified {
+                return Ok((status, Some(offset), None));
+            }
+            if bar > conf {
+                return Ok(at(not(Why::Outdone)));
+            }
+            let Some(url) = &e.parity_url else {
+                return Ok(at(not(Why::NoRepairData)));
+            };
+            let npar = entry_npar(e);
+            let bytes = db::fetch(db, url).context("downloading CTDB parity")?;
+            let Some(full) = parity::bytes_to_syndrome(geo.stride, npar, &bytes) else {
+                return Ok(at(not(Why::ParityTooShort)));
+            };
+            // An old entry's parity may give fewer syndrome words than the
+            // file; the ones it gives must agree.
+            if head.len() > npar || full[..head.len()] != head[..] {
+                return Ok(at(not(Why::ParityMismatch)));
+            }
+            Ok(match parity::compute_fixes(&enc, &full, npar, offset) {
+                None => at(not(Why::TooMuchDamage)),
+                Some(fixes) if window_crc(offset, &fixes) != Some(crc32) => at(not(Why::CrcFails)),
+                Some(fixes) => {
+                    let status = EntryStatus::Repairable {
                         confidence: conf,
                         offset,
-                        window: parity::crc_window(geo, offset),
+                        samples: fixes.len(),
+                        tracks: affected_tracks(&bounds, &fixes),
                     };
-                    return Ok((status, Some(offset), None));
+                    (status, Some(offset), Some(fixes))
                 }
-                if bar > conf {
-                    return Ok(at(not(
-                        "a more confident entry matches or repairs this rip",
-                    )));
-                }
-                let Some(url) = &e.parity_url else {
-                    return Ok(at(not("differs, and CTDB has no repair data for it")));
-                };
-                let npar = entry_npar(e);
-                let bytes = db::fetch(db, url).context("downloading CTDB parity")?;
-                let Some(full) = parity::bytes_to_syndrome(geo.stride, npar, &bytes) else {
-                    return Ok(at(not("parity file too short")));
-                };
-                // An old entry's parity may give fewer syndrome words than the
-                // file; the ones it gives must agree.
-                if head.len() > npar || full[..head.len()] != head[..] {
-                    return Ok(at(not("parity file doesn't match its entry")));
-                }
-                Ok(match parity::compute_fixes(&enc, &full, npar, offset) {
-                    None => at(not("too much damage for the repair data")),
-                    Some(fixes) if window_crc(offset, &fixes) != Some(crc32) => {
-                        at(not("corrected audio fails CTDB's CRC check"))
-                    }
-                    Some(fixes) => {
-                        let status = EntryStatus::Repairable {
-                            confidence: conf,
-                            offset,
-                            samples: fixes.len(),
-                            tracks: affected_tracks(&bounds, &fixes),
-                        };
-                        (status, Some(offset), Some(fixes))
-                    }
-                })
-            };
+            })
+        };
 
         let mut statuses = Vec::new();
         let mut entry_tocs = Vec::new();
@@ -1033,7 +1146,9 @@ pub fn run(
     distrust_below: u32,
     mismatched: &[(usize, i64)],
     progress: &mut dyn FnMut(f32),
-) -> Checked {
+) -> (Checked, Option<Vec<EntryResult>>) {
+    // The entries, unless the outcome comes from realigning a sample slip.
+    let mut entries = None;
     let first = match slip {
         Some(slip) => crate::slip::run(job, toc, db, slip, dest, progress),
         None => match analyze(
@@ -1058,15 +1173,18 @@ pub fn run(
                 {
                     let second = crate::slip::realign(job, toc, db, plan, dest, progress);
                     if matches!(second.0, Outcome::Repairable | Outcome::Repaired) {
-                        return second;
+                        return (second, None);
                     }
                 }
+                entries = Some(a.entries());
                 finish(job, &a, dest, mismatched)
             }
             Err(e) => failed(&e),
         },
     };
-    with_realign(first, job, toc, db, realign, dest, progress)
+    let checked = with_realign(first.clone(), job, toc, db, realign, dest, progress);
+    let entries = entries.filter(|_| checked == first);
+    (checked, entries)
 }
 
 /// An album found not repairable as it is (or as realigned at a single
@@ -1628,7 +1746,7 @@ mod tests {
         };
         let other = EntryStatus::NotRepairable {
             confidence: 4,
-            reason: "too different from this rip".into(),
+            reason: Why::TooDifferent,
         };
         // Only one rip has audio close enough to repair to: nothing says it
         // is right rather than this one.
@@ -1653,6 +1771,7 @@ mod tests {
             "Not repairable: too different from this rip (confidence 4); 957 samples differ in \
              tracks 3, 4, but too few rips have that audio to trust (confidence 1)"
         );
+        let weak_entries = weak.entries();
         // Two rips are enough, as for an exact match.
         let two = Analysis {
             statuses: vec![other, rep(2)],
@@ -1661,6 +1780,41 @@ mod tests {
         };
         assert_eq!(two.outcome(), Outcome::Repairable);
         assert_eq!(two.entry(), Some(CtdbMatch::new(2, 0)));
+        // The entries as reported: the weak one isn't trusted, the other
+        // settles the check.
+        let not = EntryResult {
+            status: EntryKind::NotRepairable,
+            confidence: 4,
+            offset: None,
+            samples: None,
+            tracks: None,
+            reason: Some(Why::TooDifferent),
+            left_out: None,
+            settles: false,
+        };
+        let rep = |confidence, reason, settles| EntryResult {
+            status: EntryKind::Repairable,
+            confidence,
+            offset: Some(0),
+            samples: Some(957),
+            tracks: Some(vec![3, 4]),
+            reason,
+            settles,
+            ..not.clone()
+        };
+        assert_eq!(
+            weak_entries,
+            [not.clone(), rep(1, Some(Why::TooFewRips), false)]
+        );
+        assert_eq!(two.entries(), [not.clone(), rep(2, None, true)]);
+        assert_eq!(
+            serde_json::to_value(&two.entries()[0]).unwrap(),
+            serde_json::json!({
+                "status": "not_repairable", "confidence": 4, "offset": null,
+                "samples": null, "tracks": null, "reason": "too_different",
+                "left_out": null, "settles": false,
+            })
+        );
     }
 
     #[test]
@@ -1668,6 +1822,8 @@ mod tests {
         // Three tracks; CTDB's CRC32 leaves out 5880 frames at the start
         // and 8232 at the end, AccurateRip 2940 at each end.
         let a = verified(&[0, 100_000, 200_000, 300_000], (5880, 300_000 - 8232));
+        assert_eq!(a.entries()[0].left_out, Some((5880, 8232)));
+        assert!(a.entries()[0].settles);
         // The last track reaches into the end CTDB doesn't check.
         assert_eq!(a.blind_tracks(&[(2, 0)]), vec![3]);
         assert_eq!(a.blind_tracks(&[(0, 0), (2, 0)]), vec![1, 3]);

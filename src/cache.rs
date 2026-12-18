@@ -378,6 +378,8 @@ mod tests {
             ctdb_edges: true,
             ar_offset: None,
             ctdb_match: None,
+            ctdb_entries: None,
+            cannot_check: None,
             repair_plan: None,
         }
     }
